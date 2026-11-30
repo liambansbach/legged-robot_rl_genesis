@@ -61,6 +61,7 @@ class DiagnosticsTests(unittest.TestCase):
         from robot_gym.utils.terrain import mild_heightfield, heightfield_surface, MILD_PATCHES
         cfg = GO2WCfg().terrain
         heights, origin, centers = mild_heightfield(cfg)
+        np.testing.assert_allclose((np.array(heights.shape) - 1) * cfg.horizontal_scale, [60., 20.])
         self.assertEqual(tuple(centers), MILD_PATCHES)
         xy = torch.tensor(tuple(centers.values()), dtype=torch.float32)
         h, normal = heightfield_surface(xy, torch.tensor(heights), torch.tensor(origin), cfg.horizontal_scale)

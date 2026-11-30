@@ -110,6 +110,7 @@ class GO2WCfg(BaseConfig):
 
     class terrain(LeggedRobotCfg.terrain):
         horizontal_scale = 0.1
+        patch_size_m = [12., 20.]
         mixed = {
             'options': ['flat_terrain', 'random_uniform_terrain', 'wave_terrain', 'pyramid_sloped_terrain', 'pyramid_stairs_terrain', 'stepping_stones_terrain', 'fractal_terrain'],
             'probs': [0.05, 0.2, 0.2, 0.2, 0.1, 0.2, 0.05],

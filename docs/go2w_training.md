@@ -12,11 +12,13 @@ $pkg = (Resolve-Path 'ressources/pretrained/go2w/go2w_locomotion/checkpoint').Pa
 python -m robot_gym.scripts.play --task go2w --load_run "$pkg" --checkpoint 2197 --terrain_patch uneven --command_vx 0.25 --steps 750
 ```
 
-Ordinary replay restores the saved surface, a plane for 002. Use `--terrain current` to sample the current configuration or `--terrain plane` for the infinite plane. Available mild patches are `flat`, `uneven`, `uphill`, `downhill`, `left_high` and `right_high`. Reset probabilities are 70% flat, 20% uneven and 10% ramps. The fixed uneven field combines 0.5–2 m waves, with 9 mm target RMS and a 27 mm peak limit on a 10 cm grid. Ramps reach ±4°. Resets vary XY within each patch. Physics and scoring use the collision triangles. Wheel clearance uses the oriented cylinder and the local triangle tangent. At a 3 mm target, a sampled footprint check on the uneven field gave approximately 1.3–4.7 mm vertical gaps. Episodes truncate near the outer mesh edge.
+Ordinary replay restores the saved surface, a plane for 002. Use `--terrain current` to sample the current configuration or `--terrain plane` for the infinite plane. Available mild patches are `flat`, `uneven`, `uphill`, `downhill`, `left_high` and `right_high`.
+
+The 60 × 20 m training field gives long commands room to finish. Resets vary XY within each patch and start 70% of episodes on flat ground, 20% on uneven ground and 10% on ramps. The uneven field combines 0.5–2 m waves, with 9 mm target RMS and a 27 mm peak limit on a 10 cm grid. Ramps reach ±4°. Physics and scoring use the collision triangles. Wheel clearance uses the oriented cylinder and the local triangle tangent. Episodes time out when the base comes within 0.6 m of the outer edge.
 
 ## Train and screen
 
-Use a fresh experiment name and output directory for each comparison. This first budget is 100 PPO updates, about 26.2 million transitions at 4096 environments and 64 steps per rollout.
+Use a fresh experiment name and output directory for each comparison. The pilot below runs 100 PPO updates, about 26.2 million transitions at 4096 environments and 64 steps per rollout. For the full truth stage, use `--max_iterations 2000`. It saves checkpoints every 25 iterations, so checkpoint 100 is available for an early recovery screen and the final checkpoint is 1999.
 
 ```powershell
 python -m robot_gym.scripts.train --task go2w --init_stage_from "$pkg/model_2197.pt" --experiment_name go2w_indoor_truth --num_envs 4096 --max_iterations 100 --seed 1 --logger tensorboard --training_diagnostics --headless
