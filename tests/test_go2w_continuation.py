@@ -78,7 +78,7 @@ class RewardScaleContinuation(unittest.TestCase):
         cfg, train = task_registry.get_cfgs('go2w')
         update_cfg_from_args(cfg, train, args)
         validate_training(args, cfg, train)
-        self.assertEqual(cfg.config_version, 4)
+        self.assertEqual(cfg.config_version, 5)
         self.assertIsNone(cfg.velocity_estimator)
         self.assertEqual(train.runner.checkpoint_load_cfg, dict(actor=True, critic=False, optimizer=False, iteration=False))
         self.assertEqual((train.runner.resume, train.algorithm.schedule, train.algorithm.learning_rate),

@@ -23,12 +23,16 @@ CASES = [
     ('left', 0, 0, 1., (0, .25, 0)), ('right', 0, 0, 1., (0, -.25, 0)),
     ('turn_left', 0, 0, 1., (0, 0, .8)), ('turn_right', 0, 0, 1., (0, 0, -.8)),
     ('push_com', 0, 0, 1., (0, 0, 0)), ('push_high', 0, 0, 1., (0, 0, 0)),
+    ('push_medium_reverse', 0, 0, 1., (0, 0, 0)),
     ('uneven', 0, 1, 1., (.45, 0, 0)), ('uphill', 0, 2, 1., (.45, 0, 0)),
     ('downhill', 0, 3, 1., (.45, 0, 0)), ('cross_slope', 0, 4, 1., (.45, 0, 0)),
     ('max_forward', 0, 0, 1., (1.5, 0, 0)), ('max_reverse', 0, 0, 1., (-1., 0, 0)),
     ('max_side', 0, 0, 1., (0, .6, 0)), ('max_yaw', 0, 0, 1., (0, 0, 1.5)),
     ('corner', 0, 0, 1., (1.5, .6, 1.5)), ('mirrored_corner', 0, 0, 1., (1.5, -.6, -1.5)),
 ]
+
+# Lateral Newtons and vertical offset from COM in metres, all held for 0.16 s.
+PUSHES = {'push_com': (45., 0.), 'push_high': (45., .14), 'push_medium_reverse': (-75., .14)}
 
 
 def configure_screen(cfg, args):
@@ -61,12 +65,57 @@ def stand_paths(position, velocity, yaw_rate, recovering, dt):
                 recovery_path_m=float(path[recovering].sum()), total_path_m=float(path.sum()))
 
 
+def physical_steps(data, dt):
+    """Classify measured wheel unload/reload events over the uninterrupted trajectory."""
+    events = []
+    for wheel, side in enumerate(('FL', 'FR', 'RL', 'RR')):
+        load = data['wheel_normal_force'][:, wheel]
+        if not len(load):
+            continue
+        clearance = data['wheel_clearance'][:, wheel]
+        for event in swing_events(load, clearance, data['wheel_center_body'][:, wheel], dt, reload_n=8.):
+            first, last = event['start_index'], event['end_index']
+            window = slice(first, last)
+            # Hysteresis can span intermediate loads. Require 40 ms continuously below 6 N.
+            low = load[window] < 6
+            edges = np.diff(np.r_[False, low, False].astype(int))
+            low_runs = zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1))
+            lifts = [(float(clearance[first+a:first+b].max()), (b-a)*dt) for a, b in low_runs if (b-a)*dt >= .04]
+            apex, dwell = max(lifts, default=(0., 0.))
+            step = event['completed'] and apex >= .008
+            events.append(dict(wheel=side, first=first, last=last, step=step,
+                               censored=event['left_censored'] or event['right_censored'],
+                               apex_m=apex, unloaded_s=dwell,
+                               recontact_n=float(load[last]) if event['completed'] else None,
+                               zero_command=not data['commands'][window].any(),
+                               posture=bool(data['posture_correction'][window].any()),
+                               catch=bool(data['balance_catch'][window].any())))
+    return events
+
+
+def stand_outcome(velocity, rates, rpy, hip_error, recovering, limits, dt, censored):
+    """Settled means speed, hip error and balance remain quiet through the final 250 ms."""
+    quiet = ((np.linalg.norm(velocity[:, :2], axis=1) <= .02) & (abs(rates[:, 2]) <= .03)
+             & (np.linalg.norm(rates[:, :2], axis=1) <= limits['rate_exit_rad_s'])
+             & (np.cos(rpy[:, 0]) * np.cos(rpy[:, 1]) >= np.cos(limits['tilt_exit_rad']))
+             & (abs(hip_error).max(axis=1) <= limits['hip_exit_rad']) & ~recovering)
+    last_outside = np.flatnonzero(~quiet)
+    first = int(last_outside[-1] + 1) if len(last_outside) else 0
+    dwell = (len(quiet) - first) * dt
+    success = dwell >= .25 and not censored
+    return dict(settled_at_end=bool(success), final_settled_dwell_s=dwell,
+                sustained_settle_after_s=(first + 1) * dt if success else None)
+
+
 def case_metrics(data, env, i, start):
     ok = data['valid'][:, i].astype(bool)
     d = {key: value[ok, i] for key, value in data.items()}
-    result = dict(valid_steps=len(d['phase']), failed=bool(d['failure'].any()), fallen=bool(d['fallen'].any()))
-    if d['nonfinite'].any():
-        return dict(result, nonfinite=True)
+    result = dict(valid_steps=len(d['phase']), failed=bool(d['failure'].any()), fallen=bool(d['fallen'].any()),
+                  nonfinite=bool(d['nonfinite'].any()))
+    failed_phases = d['phase'][d['failure'].astype(bool)]
+    # A fall, reset or rejected action must not supply a successful recontact.
+    d = {k: v[~d['failure'].astype(bool)] for k, v in d.items()}
+    events = physical_steps(d, env.dt)
     hip, wheels = env.hip_indices, env.wheel_action_indices
     reference = env.default_dof_pos[0, hip].cpu().numpy()
     result['initial_hip_error_rad'] = (start['q'][i, hip] - reference).tolist()
@@ -80,13 +129,13 @@ def case_metrics(data, env, i, start):
         p0 = d['base_pos'][sample[0]-1] if sample[0] else start['pos'][i]
         pos = np.vstack((p0, d['base_pos'][use]))
         velocity, rates = d['base_lin_vel'][use], d['base_ang_vel'][use]
-        load, clearance = d['wheel_normal_force'][use], d['wheel_clearance'][use]
+        load = d['wheel_normal_force'][use]
         effort = abs(d['torques'][use][:, hip])
         recover = d['recovering'][use].astype(bool)
         actual_error = d['dof_pos'][use][:, hip] - reference
         target_offset = d['applied_actions'][use][:, hip] * env.action_scale[0, hip].cpu().numpy()
         scrub = d['wheel_contact_lateral_speed'][use][load > 8]
-        stats = dict(censored=bool(d['failure'][use].any()), duration_s=len(sample)*env.dt,
+        stats = dict(censored=bool((failed_phases == phase).any()), duration_s=len(sample)*env.dt,
                      last_velocity_vx_vy_yaw=np.column_stack((velocity[:, :2], rates[:, 2]))[-round(1/env.dt):].mean(0).tolist(),
                      final_hip_error_rad=actual_error[-1].tolist(),
                      hip_servo_error_rms_rad=np.sqrt(np.mean((target_offset-actual_error)**2, axis=0)).tolist(),
@@ -95,33 +144,60 @@ def case_metrics(data, env, i, start):
                      any_wheel_clipped_fraction=float((abs(d['raw_actions'][use][:, wheels]) >= 1-1e-6).any(1).mean()),
                      loaded_scrub_rms_m_s=float(np.sqrt(np.mean(scrub**2))) if len(scrub) else None,
                      min_base_clearance_m=float(d['base_clearance'][use].min()),
-                     recovery_s=float(recover.sum()*env.dt))
+                     recovery_s=float(recover.sum()*env.dt),
+                     posture_correction_s=float(d['posture_correction'][use].sum()*env.dt),
+                     catching_s=float(d['balance_catch'][use].sum()*env.dt))
         if 'estimator_error_m_s' in d:
             err = d['estimator_error_m_s'][use]
             stats['estimator_bias_m_s'] = err.mean(0).tolist()
             stats['estimator_rmse_m_s'] = np.sqrt((err**2).mean(0)).tolist()
         if not d['commands'][use].any():
             stats.update(stand_paths(pos, velocity, rates[:, 2], recover, env.dt))
+            stats.update(stand_outcome(velocity, rates, d['rpy'][use], actual_error, recover,
+                                       env.cfg.rewards.recovery, env.dt, stats['censored']))
             stats['final_wheel_speed_rms_rad_s'] = float(np.sqrt(np.mean(d['dof_vel'][use][-round(1/env.dt):, wheels]**2)))
+        # Assign by observed unloading onset, even if recontact occurs in the next segment.
+        started = [e for e in events if d['phase'][e['first']] == phase]
+        steps = [e for e in started if e['step']]
+        stats.update(completed_steps=len(steps), completed_zero_command_steps=sum(e['zero_command'] for e in steps),
+                     posture_correction_steps=sum(e['posture'] for e in steps),
+                     catching_steps=sum(e['catch'] for e in steps),
+                     steps_by_wheel={s: sum(e['wheel'] == s for e in steps) for s in ('FL', 'FR', 'RL', 'RR')},
+                     censored_unloads=sum(e['censored'] for e in started),
+                     median_apex_m=float(np.median([e['apex_m'] for e in steps])) if steps else None,
+                     median_unloaded_s=float(np.median([e['unloaded_s'] for e in steps])) if steps else None,
+                     max_recontact_n=max((e['recontact_n'] for e in steps), default=None),
+                     unloaded_wheel_fraction=float((load < 6).mean()))
         if name == 'command' and d['desired_swing'][use].any():
-            lifts, misses, recontacts = [], 0, []
-            for j in range(4):
-                events = swing_events(load[:, j], clearance[:, j], d['wheel_center_body'][use, j], env.dt)
-                qualified = [e for e in events if e['completed'] and e['peak_clearance_m'] >= .008 and e['duration_s'] >= .04]
-                lifts.extend(e['peak_clearance_m'] for e in qualified)
-                recontacts.extend(float(load[e['end_index'], j]) for e in qualified)
-                # Count complete prescribed swing windows with no qualified unloading event.
+            misses = 0
+            for j, side in enumerate(('FL', 'FR', 'RL', 'RR')):
                 desired = d['desired_swing'][use, j] > .01
                 edges = np.diff(desired.astype(int))
                 for first in np.flatnonzero(edges == 1) + 1:
                     ends = np.flatnonzero(edges[first:] == -1)
                     if len(ends):
                         last = first + ends[0]
-                        misses += int(not any(e['start_index'] <= last and e['end_index'] > first for e in qualified))
-            stats.update(completed_swings=len(lifts), missed_swing_windows=misses,
-                         median_apex_m=float(np.median(lifts)) if lifts else None,
-                         max_recontact_n=max(recontacts, default=None), unloaded_wheel_fraction=float((load <= 6).mean()))
+                        misses += int(not any(e['step'] and e['wheel'] == side and e['first'] <= sample[last]
+                                              and e['last'] > sample[first] for e in events))
+            stats.update(completed_swings=len(steps), missed_swing_windows=misses)
         result[name] = stats
+    case = CASES[i][0]
+    disturbed = case in PUSHES
+    if disturbed or any(CASES[i][-1]):
+        window = np.flatnonzero(d['phase'] == 2)
+        if disturbed:
+            window = window[round(.16/env.dt):]
+        origin = 'push end' if disturbed else 'command release'
+    else:
+        window = np.arange(len(d['phase']))
+        origin = 'takeover'
+    result['stand_outcome'] = dict(from_event=origin, observed_s=len(window)*env.dt,
+                                   censored=result['failed'], settled_at_end=None)
+    if len(window):
+        error = d['dof_pos'][window][:, hip] - reference
+        result['stand_outcome'].update(stand_outcome(d['base_lin_vel'][window], d['base_ang_vel'][window],
+            d['rpy'][window], error, d['recovering'][window].astype(bool), env.cfg.rewards.recovery, env.dt,
+            result['failed']))
     return result
 
 
@@ -136,32 +212,46 @@ def evaluate_recovery(env, runner, args, out):
     commands = tensor(command).float()
     zero = torch.zeros_like(commands)
     schedule = [(2., zero), (3., commands), (5., zero)]
-    push = [names.index('push_com'), names.index('push_high')]
+    push = [names.index(name) for name in PUSHES]
 
     def apply_push(phase):
         if phase == 2:
-            force = tensor([[0., 45., 0.]] * 2)
+            force = tensor([[0., lateral, 0.] for lateral, _ in PUSHES.values()])
             env.push_force[push, 0] = force
-            env.push_torque[push, 0] = push_moment(force, tensor([0., .14]))
+            env.push_torque[push, 0] = push_moment(force, tensor([height for _, height in PUSHES.values()]))
             env.push_steps_left[push] = round(.16 / env.cfg.sim.dt)
 
     sources = [args.velocity_source] if args.velocity_source else (['truth', 'estimated'] if enabled(env.cfg) else ['truth'])
     report = dict(cases=CASES, seed=args.seed if args.seed is not None else env.cfg.seed,
-                  seconds=[x[0] for x in schedule], hip_order=['FL', 'FR', 'RL', 'RR'], results={})
+                  push_duration_s=.16, push_force_y_n_and_height_m=PUSHES,
+                  seconds=[x[0] for x in schedule], hip_order=['FL', 'FR', 'RL', 'RR'],
+                  step_definition="Wheel unloads below 6 N for at least 40 ms, clears 8 mm and reloads above 8 N. "
+                                  "Counted by onset across segment boundaries. Posture and catch counts can overlap.",
+                  settle_definition="Uninterrupted final 250 ms within the hip/tilt/rate exit limits, planar speed "
+                                    "at most 0.02 m/s, yaw rate at most 0.03 rad/s and both recovery flags clear.",
+                  results={})
     for source in sources:
         set_seed(report['seed'])
         env.set_fixed_command((0., 0., 0.))
+        pair = names.index('post_stand'), names.index('post_stand_friction_1.3')
+        env.reset_pairs = [pair]
         env.reset()
+        env.reset_pairs = []
+        initial = [env.dof_pos, env.dof_vel, env.base_pos, env.base_quat, env.base_lin_vel, env.base_ang_vel,
+                   env.get_observations()['policy']]
+        if enabled(env.cfg):
+            initial.append(env.sensor_history.history)
+        initial = torch.cat([v.flatten(1) for v in initial], dim=1)
+        torch.testing.assert_close(initial[pair[0]], initial[pair[1]], rtol=0, atol=0)
+        if report['results']:
+            torch.testing.assert_close(initial, first, rtol=0, atol=0)
+        first = initial
         ratios = tensor(friction).float()[:, None].expand(-1, 4)
         env.robot.set_friction_ratio(ratios, env.foot_link_indices_local)
         actual = loaded_properties(env)['effective_friction']
         torch.testing.assert_close(actual, ratios)
         report['wheel_friction_readback'] = actual[:, 0].tolist()
         start = dict(pos=env.base_pos.cpu().numpy().copy(), q=env.dof_pos.cpu().numpy().copy())
-        if report['results']:
-            np.testing.assert_array_equal(start['q'], first['q'])
-            np.testing.assert_array_equal(start['pos'], first['pos'])
-        first = start
         policy = inference_policy(runner, env, source)
         data = rollout_precision(env, policy, schedule, phase_start=apply_push)
         report['results'][source] = {name: case_metrics(data, env, i, start) for i, name in enumerate(names)}

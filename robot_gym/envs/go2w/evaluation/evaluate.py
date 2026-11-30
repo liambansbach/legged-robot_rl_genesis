@@ -222,8 +222,8 @@ def response_metrics(velocity, target, dt, start):
     return result
 
 
-def swing_events(normal_load, clearance, position_body, dt):
-    """One limb/window: unload <=6 N, reload >10 N; >=2 mm identifies geometric lift.
+def swing_events(normal_load, clearance, position_body, dt, *, reload_n=10.):
+    """One limb/window: unload <=6 N, reload above reload_n; >=2 mm identifies geometric lift.
 
     Hysteresis is analysis only. Boundary intervals remain censored. Displacement
     spans the last loaded sample to reloading; low-clearance unloading is retained.
@@ -236,7 +236,7 @@ def swing_events(normal_load, clearance, position_body, dt):
         if loaded:
             if not at_end and normal_load[i] <= 6:
                 start, loaded = i, False
-        elif at_end or normal_load[i] > 10:
+        elif at_end or normal_load[i] > reload_n:
             peak = float(np.max(clearance[start:i]))
             stop = min(i, len(normal_load) - 1)
             events.append({

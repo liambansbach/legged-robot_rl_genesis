@@ -14,7 +14,7 @@ from genesis.utils.geom import quat_to_xyz, transform_by_quat, inv_quat, xyz_to_
 from robot_gym.envs.base.base_task import BaseTask
 from robot_gym.utils.helpers import class_to_dict
 from .legged_robot_config import LeggedRobotCfg
-from robot_gym.utils.terrain import build_terrain_spec, heightfield_surface, MILD_STARTS
+from robot_gym.utils.terrain import build_terrain_spec, heightfield_surface
 
 class LeggedRobot(BaseTask):
     def __init__(self, cfg: LeggedRobotCfg, sim_params, sim_device, headless):
@@ -301,8 +301,8 @@ class LeggedRobot(BaseTask):
         """
         # Base-Pos & -Orientation (Quaternions)
         self.base_pos[:] = self.robot.get_pos()
-        ground_height, self.ground_normal = self.terrain_surface(self.base_pos[:, :2])
-        self.base_clearance = self.base_pos[:, 2] - ground_height
+        self.foot_pos[:] = self.robot.get_links_pos(self.foot_link_indices_local)
+        self.current_ankle_heights[:] = self.foot_pos[..., 2]
         self.base_quat[:] = self.robot.get_quat()
         self.rpy[:] = quat_to_xyz(self.base_quat) # roll, pitch, yaw (in euler angles)
 
@@ -310,7 +310,16 @@ class LeggedRobot(BaseTask):
         inv_q = inv_quat(self.base_quat)
         self.projected_gravity[:] = transform_by_quat(self.global_gravity, inv_q)
         velocity = self.robot.get_vel()
-        self.terrain_normal_velocity = (velocity * self.ground_normal).sum(dim=-1)
+        if self.height_samples is None:
+            self.base_clearance = self.base_pos[:, 2]
+            self.terrain_normal_velocity = velocity[:, 2]
+        else:
+            xy = torch.cat((self.base_pos[:, None, :2], self.foot_pos[..., :2]), dim=1)
+            height, normal = self.terrain_surface(xy)
+            self.base_clearance = self.base_pos[:, 2] - height[:, 0]
+            self.current_ankle_heights -= height[:, 1:]
+            self.ground_normal = normal[:, 0]
+            self.terrain_normal_velocity = (velocity * self.ground_normal).sum(dim=-1)
         self.base_lin_vel[:] = transform_by_quat(velocity, inv_q)
         self.base_ang_vel[:] = transform_by_quat(self.robot.get_ang(), inv_q)
 
@@ -319,49 +328,46 @@ class LeggedRobot(BaseTask):
         self.dof_vel[:] = self.robot.get_dofs_velocity(dofs_idx_local=self.joint_dof_idx)
 
         self.torques[:] = self.robot.get_dofs_control_force(dofs_idx_local=self.joint_dof_idx)
-        self.foot_pos[:] = self.robot.get_links_pos(self.foot_link_indices_local)
-        self.current_ankle_heights[:] = self.foot_pos[:, :, 2]
-        if self.height_samples is not None:
-            self.current_ankle_heights -= self.terrain_surface(self.foot_pos[..., :2])[0]
         self.foot_lin_vel[:] = self.robot.get_links_vel(self.foot_link_indices_local)
         self.foot_euler[:] = quat_to_xyz(self.robot.get_links_quat(self.foot_link_indices_local))
         self.foot_contacts[:] = self._compute_foot_contacts()
 
-    def _compute_foot_contacts(self):
-        """
-        Compute binary foot-ground contacts for all feet.
-
-        Returns:
-            foot_contacts: Bool tensor of shape (num_envs, num_feet)
-        """
-
-        num_feet = self.foot_link_indices.numel()
-
+    def ground_contacts(self):
+        """Ground-only solver manifold, including world normals and normal loads."""
         contacts = self.robot.get_contacts(
             exclude_self_contact=True,
             with_entity=self.ground_floor_entity,
             is_padded=True,
         )
-        if "normal" in contacts and (self.height_samples is not None or getattr(self.cfg.init_state, 'stand_reset', None)):
-            contacts["normal_load"] = (contacts["force_a"] * contacts["normal"]).sum(dim=-1).abs()
-        if getattr(self, "wheel_geometry_enabled", getattr(self, "step_recovery", False)):
-            self._update_wheel_support(contacts)
+        force = contacts["force_a"]
+        if "normal" not in contacts:
+            if getattr(self, "height_samples", None) is None:
+                contacts["normal"] = force.new_tensor([0., 0., 1.]).expand_as(force)
+            else:
+                xy = torch.where(contacts["valid_mask"][..., None], contacts["position"][..., :2], 0.)
+                contacts["normal"] = self.terrain_surface(xy)[1]
+        # Equal and opposite pair forces have identical normal magnitudes on both sides.
+        load = (force * contacts["normal"]).sum(dim=-1).abs()
+        contacts["normal_load"] = torch.where(contacts["valid_mask"], load, 0.)
+        return contacts
+
+    def _compute_foot_contacts(self):
+        """Compute binary foot-ground contacts for all feet."""
+        num_feet = self.foot_link_indices.numel()
+        contacts = self.ground_contacts()
+        self._update_ground_contacts(contacts)
         if getattr(self, "physics_diagnostics", None) is not None:
             self.physics_diagnostics.contacts(contacts)
 
         valid_mask = contacts["valid_mask"]              # (N, K)
         link_a = contacts["link_a"]                      # (N, K)
         link_b = contacts["link_b"]                      # (N, K)
-        force_a = contacts["force_a"]                    # (N, K, 3)
-        force_b = contacts["force_b"]                    # (N, K, 3)
 
         # Stack both contact sides into one common representation
         contact_links = torch.cat([link_a, link_b], dim=1)           # (N, 2K)
-        contact_forces = torch.cat([force_a, force_b], dim=1)        # (N, 2K, 3)
         contact_valid = torch.cat([valid_mask, valid_mask], dim=1)   # (N, 2K)
 
-        normal_force = (contacts["normal_load"].repeat(1, 2) if "normal_load" in contacts
-                        else contact_forces[..., 2].abs())
+        normal_force = contacts["normal_load"].repeat(1, 2)
 
         force_threshold = self.cfg.rewards.contact_force_threshold
         contact_valid = contact_valid & (normal_force > force_threshold)
@@ -382,6 +388,9 @@ class LeggedRobot(BaseTask):
         self.nonfoot_contact_count[:] = (robot_side & ~is_foot_contact.any(dim=2)).sum(dim=1)
         self.base_contact[:] = (contact_links == self.robot.base_link.idx).any(dim=1)
         return foot_contacts
+
+    def _update_ground_contacts(self, contacts):
+        """Tasks may collect additional support state from the same ground manifold."""
 
     def _create_genesis_scene(self):
         """ Initializes the genesis scene with the provided configuration"""
@@ -599,7 +608,7 @@ class LeggedRobot(BaseTask):
         quat = transform_quat_by_quat(xyz_to_quat(angles), nominal)
         if self.height_samples is not None:
             pos = torch.tensor(cfg.pos, device=self.device).expand(n, -1).clone()
-            if self.current_terrain_type == "mild":
+            if hasattr(self, "terrain_starts"):
                 kinds = torch.multinomial(self.terrain_probabilities, n, replacement=True)
                 forced = self.terrain_reset_kind[env_ids]
                 kinds = torch.where(forced >= 0, forced, kinds)
@@ -709,6 +718,7 @@ class LeggedRobot(BaseTask):
         self.extras = {"observations": {}}
         self.projected_gravity = torch.zeros((N, 3), device=self.device, requires_grad=False)
         self.global_gravity = torch.tensor([0.0, 0.0, -1.0], device=self.device).repeat(N,1)
+        self.ground_normal = -self.global_gravity
         self.actions = torch.zeros((N, A), dtype=torch.float, device=self.device, requires_grad=False)
         self.last_actions = torch.zeros_like(self.actions)
         self.dof_pos = torch.zeros_like(self.actions)
@@ -915,13 +925,12 @@ class LeggedRobot(BaseTask):
             self.terrain_spacing = float(ground.terrain_scale[0])
             cells = self.height_samples.new_tensor(self.height_samples.shape) - 1
             self.terrain_upper_xy = self.terrain_origin[:2] + cells * self.terrain_spacing
-        if terrain_spec.terrain_type == "mild":
-            flat, uneven, ramp = self.cfg.terrain.spawn_fractions
-            self.terrain_probabilities = self.height_samples.new_tensor([flat, uneven] + [ramp / 4] * 4)
-            self.terrain_starts = self.height_samples.new_tensor(tuple(MILD_STARTS.values()))
+        if terrain_spec.spawn_centers:
+            self.terrain_probabilities = self.height_samples.new_tensor(terrain_spec.spawn_probabilities)
+            self.terrain_starts = self.height_samples.new_tensor(tuple(terrain_spec.spawn_centers.values()))
             self.terrain_kind = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
             patch = getattr(self.cfg.terrain, "reset_patch", None)
-            kind = -1 if patch is None else tuple(MILD_STARTS).index(patch)
+            kind = -1 if patch is None else tuple(terrain_spec.spawn_centers).index(patch)
             self.terrain_reset_kind = torch.full_like(self.terrain_kind, kind)
 
     def terrain_surface(self, xy):
@@ -986,7 +995,8 @@ class LeggedRobot(BaseTask):
         
 
         # build genesis scene after adding all entities. -> Must be done before acquiring any tensor (e.g. forces, states, etc.)
-        self.sim.build(n_envs=self.cfg.env.num_envs)
+        self.sim.build(n_envs=self.cfg.env.num_envs,
+                       center_envs_at_origin=getattr(self.cfg.viewer, "center_envs_at_origin", True))
 
         if getattr(self.cfg.env, "capture_joint_dynamics", False):
             from robot_gym.utils.diagnostics import joint_dynamics

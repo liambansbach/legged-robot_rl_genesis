@@ -147,7 +147,7 @@ class ReferenceTracking(unittest.TestCase):
         env.base_ang_vel[1, 0] = .86
         env.projected_gravity = torch.tensor([[.07, 0., -.9975]]).repeat(6, 1)
         env.projected_gravity[2, 0] = .20
-        for name in ('hip_error_ticks', 'hip_settle_ticks', 'catch_settle_ticks', 'recovery_ticks'):
+        for name in ('hip_error_ticks', 'hip_settle_ticks', 'catch_settle_ticks', 'recovery_ticks', 'relief_ticks'):
             setattr(env, name, torch.zeros(6, dtype=torch.long))
         for name in ('posture_correction', 'balance_catch', 'recovering'):
             setattr(env, name, torch.zeros(6, dtype=torch.bool))
@@ -162,6 +162,19 @@ class ReferenceTracking(unittest.TestCase):
         for _ in range(10):
             env._update_recovery()
         self.assertEqual(env.recovering.tolist(), [True, False, False, False, False, False])
+        # A persistent squatted/splayed stance loses every temporary discount.
+        for _ in range(80):
+            env._update_recovery()
+        self.assertTrue(env.posture_correction[0])
+        self.assertEqual(float(env.recovery_relief[0]), 0.)
+        env.recovery_ticks[0] = round(3. / env.dt)
+        env.command_steps_left[0] = 1
+        env.base_ang_vel[0, 0] = 1.
+        env._update_recovery()
+        self.assertTrue(env.balance_catch[0])
+        self.assertEqual(float(env.recovery_relief[0]), 1.)
+        self.assertEqual(env.command_steps_left[0], 1)
+        env.base_ang_vel.zero_()
         env.dof_pos[0, 8] = .05
         for _ in range(10):
             env._update_recovery()
@@ -172,6 +185,7 @@ class ReferenceTracking(unittest.TestCase):
         env = self.fixture()
         env.commands.zero_()
         env.recovering = torch.tensor([False, True, True, True, True, True])
+        env.recovery_relief = env.recovering.float()
         env.hip_indices = [0, 4, 8, 12]
         env.leg_action_indices = [i for i in range(16) if i % 4 != 3]
         env.wheel_action_indices = [3, 7, 11, 15]
@@ -202,6 +216,32 @@ class ReferenceTracking(unittest.TestCase):
         env.torques[0, 0] = env.torques[1, 1] = .5
         effort = env._reward_normalized_effort()
         torch.testing.assert_close(effort[0], 13 * effort[1])
+
+        # Same mechanics, but a long-lived recovery flag: full phase, wheel and support
+        # costs return; the existing pose term still charges occupancy and hip error.
+        env.recovery_relief.zero_()
+        env.dof_vel.fill_(1.)
+        for fn in (env._reward_phase_clearance, env._reward_phase_support,
+                   env._reward_insufficient_support, env._reward_wheel_rate_zero):
+            cost = fn()
+            torch.testing.assert_close(cost, cost[0].expand_as(cost))
+        pose = env._reward_reference_pose()
+        self.assertGreater(pose[1], pose[0])
+        self.assertGreater(pose[2], pose[1])
+
+    def test_loaded_scrub_during_unphased_correction_and_catch(self):
+        env = self.fixture()
+        env.commands.zero_()
+        env.commands[4:, 1] = .25
+        env.wheel_center_lateral_speed = torch.zeros(6, 4)
+        env.wheel_contact_lateral_speed = torch.ones(6, 4)
+        env.loaded_wheels = torch.ones(6, 4, dtype=torch.bool)
+        env.loaded_wheels[:, 2:] = False
+        env.posture_correction = torch.tensor([False, True, True, False, False, False])
+        env.balance_catch = torch.tensor([False, False, True, True, False, True])
+        env.recovery_relief = (env.balance_catch | env.posture_correction).float()
+        weight = env.cfg.rewards.recovery['posture_scrub_fraction']
+        torch.testing.assert_close(env._reward_lateral_wheel_scrub(), torch.tensor([0., .5*weight, 0., 0., .5, 0.]))
 
     def test_fresh_fixed_complete_and_rejects_loading(self):
         cfg,train,args=self.resolve()

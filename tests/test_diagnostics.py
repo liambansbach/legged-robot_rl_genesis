@@ -64,25 +64,36 @@ class DiagnosticsTests(unittest.TestCase):
         torch.testing.assert_close(cylinder_clearance(p, q, *geometry, surface=slope, vertical=True), gap / .8)
 
     def test_mild_terrain_samples_all_signed_patches_on_actual_grid(self):
-        from robot_gym.utils.terrain import mild_heightfield, heightfield_surface, MILD_STARTS
+        from robot_gym.utils.terrain import mild_heightfield, heightfield_surface, MILD_PATCHES
         cfg = GO2WCfg().terrain
-        heights, origin = mild_heightfield(cfg)
-        xy = torch.tensor(tuple(MILD_STARTS.values()), dtype=torch.float32)
+        heights, origin, centers = mild_heightfield(cfg)
+        self.assertEqual(tuple(centers), MILD_PATCHES)
+        xy = torch.tensor(tuple(centers.values()), dtype=torch.float32)
         h, normal = heightfield_surface(xy, torch.tensor(heights), torch.tensor(origin), cfg.horizontal_scale)
         gradients = -normal[:, :2] / normal[:, 2:]
         torch.testing.assert_close(gradients[0], torch.zeros(2))
         self.assertLessEqual(h[1].abs(), cfg.relief_m)
         expected = torch.tensor([[1., 0.], [-1., 0.], [0., 1.], [0., -1.]]) * np.tan(np.deg2rad(4))
         torch.testing.assert_close(gradients[2:], expected)
+        old = SimpleNamespace(horizontal_scale=.8, ramp_degrees=4., relief_m=.01)
+        old_field, old_origin, old_centers = mild_heightfield(old)
+        np.testing.assert_array_equal(old_field, heights)
+        self.assertEqual(old_origin, (-24., -24., 0.))
+        self.assertEqual(tuple(old_centers.values()), ((0, 0), (32, 0), (56, 0), (72, 0), (112, -8), (112, 8)))
+        cfg.patch_size_m = [16., 24.]
+        smaller, origin, centers = mild_heightfield(cfg)
+        scaled_xy = torch.tensor(tuple(centers.values()), dtype=torch.float32)
+        torch.testing.assert_close(scaled_xy, xy / 2)
+        _, normal = heightfield_surface(scaled_xy, torch.tensor(smaller), torch.tensor(origin), cfg.horizontal_scale)
+        torch.testing.assert_close(-normal[2:, :2] / normal[2:, 2:], expected)
 
     def test_selective_terrain_sampler_uses_configured_reset_fractions(self):
         from robot_gym.envs.base.legged_robot import LeggedRobot
-        from robot_gym.utils.terrain import MILD_STARTS
         env = LeggedRobot.__new__(LeggedRobot)
         env.cfg, env.device = GO2WCfg(), "cpu"
         env.sim = Mock()
-        env.sim.add_entity.return_value = SimpleNamespace(terrain_hf=np.zeros((2, 2), np.float32),
-                                                          terrain_scale=[.8, 1.])
+        env.sim.add_entity.side_effect = lambda morph, **kw: SimpleNamespace(
+            terrain_hf=morph.height_field, terrain_scale=[morph.horizontal_scale, morph.vertical_scale])
         env.num_envs = 12001
         with patch.object(gs.morphs, "Terrain", SimpleNamespace), patch.object(gs.materials, "Rigid", SimpleNamespace):
             env._create_ground_plane()
@@ -97,8 +108,10 @@ class DiagnosticsTests(unittest.TestCase):
         sampled = env.terrain_kind[ids].clamp(max=2).bincount() / len(ids)
         torch.testing.assert_close(sampled, torch.tensor([.8, .1, .1]), atol=.012, rtol=0.)
         pos = env.robot.set_pos.call_args.args[0]
-        starts = torch.tensor(tuple(MILD_STARTS.values())).float()
+        starts = env.terrain_starts
         torch.testing.assert_close(pos[:, :2], starts[env.terrain_kind[ids]])
+        z, _ = env.terrain_surface(pos[:, :2])
+        torch.testing.assert_close(pos[:, 2], z + env.cfg.init_state.pos[2])
         torch.testing.assert_close(env.robot.set_pos.call_args.kwargs['envs_idx'], ids)
         env.cfg.terrain.reset_patch = "right_high"
         with patch.object(gs.morphs, "Terrain", SimpleNamespace), patch.object(gs.materials, "Rigid", SimpleNamespace):
@@ -191,6 +204,22 @@ class DiagnosticsTests(unittest.TestCase):
             self.assertEqual(bool(e.loaded_wheels[0, 0]), sum(values) > 8)
             self.assertEqual(bool(legacy[0, 0]), max(values) > 8)
             self.assertEqual(e.wheel_normal_force[0, 0], sum(values))
+        # A plain robot configuration also uses the solver normal if provided.
+        e.cfg.init_state = SimpleNamespace()
+        c = contacts([0.])
+        c["normal"] = torch.tensor([[[0., .6, .8]]])
+        c["force_a"] = 9 * c["normal"]
+        c["force_b"] = -c["force_a"]
+        e.robot.get_contacts.return_value = c
+        self.assertTrue(e._compute_foot_contacts()[0, 0])  # Normal load 9 N; vertical component 7.2 N.
+        torch.testing.assert_close(e.wheel_normal_force[0, 0], torch.tensor(9.))
+        # Backends omitting normals use the underlying triangle at the actual contact point.
+        del c["normal"]
+        c["position"] = torch.tensor([[[.2, .3, -.225]]])
+        e.height_samples = torch.tensor([[0., -.75], [0., -.75]])
+        e.terrain_spacing, e.terrain_origin = 1., torch.zeros(3)
+        self.assertTrue(e._compute_foot_contacts()[0, 0])
+        torch.testing.assert_close(e.wheel_normal_force[0, 0], torch.tensor(9.))
 
     def test_finite_cylinder_signed_camber_offset_heading_and_spin(self):
         geometry = wheel_cylinders(URDF, GO2WCfg().asset.foot_link_names)

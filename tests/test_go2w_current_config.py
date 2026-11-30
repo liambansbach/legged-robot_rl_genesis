@@ -115,6 +115,24 @@ class CurrentConfig(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'canonical'):
             validate_training(args, cfg, train)
 
+    def test_schema4_resume_keeps_the_saved_reset_and_reward_contract(self):
+        cfg, train, _ = resolved()
+        saved = dict(env_cfg=class_to_dict(cfg), train_cfg=class_to_dict(train))
+        old = saved['env_cfg']
+        old['config_version'] = 4
+        old['init_state'].update(joint_position_noise=0., joint_velocity_noise=0.)
+        old['domain_rand']['friction_range'] = [.6, 1.2]
+        old['terrain'].pop('patch_size_m', None)
+        old['terrain']['terrain_kwargs']['sloped_terrain'] = {'slope': .06}
+        for field in ('relief_period_s', 'posture_scrub_fraction'):
+            del old['rewards']['recovery'][field]
+        restored, _ = restore_saved_config(saved)
+        self.assertEqual(class_to_dict(restored), old)
+        old['rewards']['recovery']['relief_period_s'] = .8
+        with self.assertRaisesRegex(ValueError, 'schema 5'):
+            restore_saved_config(saved)
+        self.assertEqual(cfg.domain_rand.friction_range, [.6, 1.4])
+
     def test_clipped_delayed_fixed_reference_offsets_and_reset_observation(self):
         env = sampler_fixture(3)
         cfg = env.cfg
@@ -142,7 +160,7 @@ class CurrentConfig(unittest.TestCase):
         env.reset_kind_override = torch.tensor([0, 1, 2])
         env._reset_dofs(torch.arange(3))
         observed_error = (env.dof_pos - env.default_dof_pos)[:, env.leg_action_indices].clone()
-        torch.testing.assert_close(observed_error[0], torch.zeros(12))
+        self.assertLess(float(observed_error[0].abs().max()), cfg.init_state.joint_position_noise + 1e-6)
         self.assertTrue((observed_error[1:, 0].abs() >= .02).all())
         nominal = env.default_dof_pos.clone()
         env.action_history = torch.zeros(3, 3, 16)
@@ -193,7 +211,12 @@ class CurrentConfig(unittest.TestCase):
         kind = env.reset_kind[rows]
         torch.testing.assert_close(kind.bincount().float() / len(rows), torch.tensor([.5, .4, .1]), atol=.025, rtol=0.)
         self.assertEqual(env.reset_kind[0], 9)
-        self.assertTrue((residual[kind == 0] == 0.).all())
+        amplitude = env.cfg.init_state.joint_position_noise
+        nominal = residual[kind == 0][:, env.leg_action_indices]
+        self.assertTrue((nominal.abs() <= amplitude + 1e-6).all())
+        self.assertTrue((nominal.std(dim=0) > .4 * amplitude).all())
+        wheels = [i for i in range(len(env.joint_names)) if i not in env.leg_action_indices]
+        self.assertTrue((residual[:, wheels] == 0.).all())
         hips = residual[:, env.hip_indices]
         self.assertTrue((hips[kind > 0].sign() == torch.tensor([1, -1, 1, -1])).all())
         self.assertTrue((hips[kind == 1, :2].abs() < .08).all())
@@ -203,8 +226,30 @@ class CurrentConfig(unittest.TestCase):
         self.assertTrue((hips.abs() <= .30).all())
         # All eight flexion residuals must belong to one source, including the side-specific thigh signs.
         joints = [i for i in env.leg_action_indices if i not in env.hip_indices]
-        same = torch.isclose(residual[kind != 0][:, None, joints], env.reset_templates[None, :, joints], atol=1e-6)
+        same = torch.isclose(residual[kind != 0][:, None, joints], env.reset_templates[None, :, joints], atol=amplitude+1e-6)
         self.assertTrue(same.all(2).any(1).all())
+        self.assertGreater(torch.unique(residual[kind == 1, joints[0]]).numel(), 100)
+        env.reset_pairs = [(1, 2)]
+        paired = env._sample_reset_positions(env.all_env_ids)
+        torch.testing.assert_close(paired[1], paired[2], atol=0., rtol=0.)
+        self.assertEqual(env.reset_kind[1], env.reset_kind[2])
+
+    def test_selective_joint_velocity_jitter_is_physical_and_bounded(self):
+        torch.manual_seed(9)
+        env = sampler_fixture(16)
+        env.joint_dof_idx = list(range(6, 22))
+        env.num_dof = 16
+        env.robot = Mock(n_dofs=22)
+        env.height_samples = None
+        ids = torch.tensor([2, 5, 7, 9])
+        LeggedRobot._reset_root_states(env, ids)
+        args, kwargs = env.robot.set_dofs_velocity.call_args
+        torch.testing.assert_close(kwargs['envs_idx'], ids)
+        rates = args[0]
+        self.assertEqual(rates.shape, (4, 22))
+        self.assertTrue((rates[:, :6] == 0.).all())
+        self.assertTrue((rates[:, 6:].abs() <= env.cfg.init_state.joint_velocity_noise).all())
+        self.assertTrue((rates[:, 6:].std(0) > 0.).all())
 
     def test_all_family_overrides_and_core_edge_reserve(self):
         families = torch.arange(7).repeat_interleave(64)

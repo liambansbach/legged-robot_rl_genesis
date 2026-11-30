@@ -1,12 +1,14 @@
 """Small keyboard checks plus the real shared command/observation/reset paths."""
 
 from collections import defaultdict
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 import sys
 import unittest
 
+import numpy as np
 import torch
 
 import test_fixed_command
@@ -17,7 +19,7 @@ from robot_gym.utils.manual_control import KeyboardInput, adjust_limits, held_ax
 
 def arguments(*flags):
     with patch.object(sys, "argv", ["play", *flags]):
-        return get_args()
+        return get_args(play=True)
 
 
 class ManualControlTests(unittest.TestCase):
@@ -151,6 +153,8 @@ class ManualControlTests(unittest.TestCase):
             limits = tuple(tuple(getattr(cfg.commands.ranges, name))
                            for name in ("lin_vel_x", "lin_vel_y", "ang_vel_yaw"))
             e.sim.viewer.is_alive.return_value = True
+            e.sim.viewer.lock = nullcontext()
+            e.sim.envs_offset = np.array([[2., -1., 0.]])
             e.max_episode_length = 1000
             e.reset = Mock()
             if task == "go2w":
@@ -206,6 +210,9 @@ class ManualControlTests(unittest.TestCase):
                  patch.object(task_registry, "make_alg_runner", return_value=(runner, train)), \
                  patch("robot_gym.utils.manual_control.KeyboardInput", return_value=keyboard):
                 play(arguments("--task", task, "--manual_control", *extra))
+            e.sim.viewer.set_camera_pose.assert_called_once()
+            np.testing.assert_array_equal(e.sim.viewer.set_camera_pose.call_args.kwargs["lookat"], [2., -1., 0.])
+            e.sim.viewer.follow_entity.assert_not_called()
             self.assertEqual(len(seen), 3)
             keyboard.close.assert_called_once()
 

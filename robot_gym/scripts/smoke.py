@@ -57,13 +57,25 @@ def smoke(args):
     env.command_resampling_enabled = False
     env.commands.zero_()
     if args.task == "go2w" and env.current_terrain_type == "mild":
-        from robot_gym.utils.terrain import MILD_STARTS
-        env.terrain_reset_kind[:] = env.all_env_ids % len(MILD_STARTS)
+        env.terrain_reset_kind[:] = env.all_env_ids % len(env.terrain_starts)
         env.reset_kind_override = env.all_env_ids % 3
         env.reset()
         pos = env.robot.get_pos()
         height, normal = env.terrain_surface(pos[:, :2])
         torch.testing.assert_close(height, env.ground_floor_entity.get_terrain_height(pos[:, None, :2])[:, 0])
+        # Sample inside both collision triangles and recover their gradients from Genesis heights.
+        cell = ((pos[:, :2] - env.terrain_origin[:2]) / env.terrain_spacing).floor()
+        uv = pos.new_tensor([[.2, .3], [.8, .7]])
+        probe = env.terrain_origin[:2] + (cell[:, None] + uv) * env.terrain_spacing
+        z, normals = env.terrain_surface(probe)
+        ground = env.ground_floor_entity.get_terrain_height
+        native_z = ground(probe)
+        torch.testing.assert_close(z, native_z)
+        delta = env.terrain_spacing / 16
+        dx = (ground(probe + pos.new_tensor([delta, 0])) - native_z) / delta
+        dy = (ground(probe + pos.new_tensor([0, delta])) - native_z) / delta
+        torch.testing.assert_close(-normals[..., :2] / normals[..., 2:], torch.stack((dx, dy), -1),
+                                   atol=3e-5, rtol=1e-4)
         vertical_gap = env.wheel_clearance / env.terrain_surface(env.foot_pos[..., :2])[1][..., 2]
         torch.testing.assert_close(vertical_gap.amin(1), torch.full_like(height, .003), atol=1e-4, rtol=0.)
         torch.testing.assert_close(env.terrain_kind, env.terrain_reset_kind)

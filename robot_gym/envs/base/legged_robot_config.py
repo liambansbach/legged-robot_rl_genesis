@@ -22,6 +22,7 @@ class LeggedRobotCfg(BaseConfig):
         # "random"             -> WARNING!! randomly choose one entry from options - preferably use mixed mode to lower simulation overhead
         # or directly one Genesis terrain type, e.g. "wave_terrain"
         mode = "plane"
+        patch_size_m = [32., 48.]  # Length and full width of a mild strip.
         spawn_fractions = [0.8, 0.1, 0.1]  # Used only in mild mode; 0.8 m grid spacing suffices.
         relief_m = 0.01
         ramp_degrees = 4.
@@ -44,8 +45,8 @@ class LeggedRobotCfg(BaseConfig):
         curriculum = False
 
         # global geometry
-        n_subterrains = (7, 7) # number should be odd to have a center terrain tile
-        subterrain_size = (4.0, 4.0) # size musst be divisible by horizontal_scale!
+        n_subterrains = [7, 7]  # Odd counts give a central terrain tile.
+        subterrain_size = [4.0, 4.0]  # Each dimension must be divisible by horizontal_scale.
  
         # lower horizontal_scale = finer mesh = less low-poly look
         horizontal_scale = 0.25   # basically the grid size of each tile in meters   0.25 
@@ -64,7 +65,7 @@ class LeggedRobotCfg(BaseConfig):
         # only used if mode == "heightfield"
         heightfield = None
 
-        color = (0.18, 0.18, 0.21)
+        color = [0.18, 0.18, 0.21]
 
         class mixed:
             options = [

@@ -20,6 +20,30 @@ def arguments(task, run, *extra):
 
 
 class ReplayTests(unittest.TestCase):
+    def test_play_terrain_is_independent_of_benchmark_terrain(self):
+        from robot_gym.scripts.play import configure_play
+        args = arguments("go2w", "unused")
+        for saved_mode, override, patch, expected in (
+            ("plane", None, None, "plane"), ("mild", None, None, "mild"),
+            ("mild", "plane", None, "plane"), ("plane", "current", None, "mild"),
+            ("plane", None, "uphill", "mild"), ("mild", None, "downhill", "mild"),
+        ):
+            with self.subTest(saved_mode=saved_mode, override=override, patch=patch):
+                cfg, _ = task_registry.get_cfgs("go2w")
+                cfg.terrain.mode, cfg.terrain.ramp_degrees = saved_mode, 2.
+                args.terrain, args.terrain_patch = override, patch
+                configure_play(cfg, args)
+                self.assertEqual(cfg.terrain.mode, expected)
+                self.assertEqual(getattr(cfg.terrain, "reset_patch", None), patch)
+                use_current = override == "current" or (patch and saved_mode == "plane")
+                self.assertEqual(cfg.terrain.ramp_degrees, 4. if use_current else 2.)
+        cfg, _ = task_registry.get_cfgs("go2w")
+        configure_nominal(cfg, args)
+        self.assertEqual(cfg.terrain.mode, "plane")
+        args.terrain, args.terrain_patch = "plane", "uphill"
+        with self.assertRaisesRegex(ValueError, "--terrain plane"):
+            configure_play(cfg, args)
+
     def test_runs_own_their_mutable_settings(self):
         for task in ("dodo", "go2", "go2w"):
             with self.subTest(task=task):

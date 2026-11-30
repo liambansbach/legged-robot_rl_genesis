@@ -143,7 +143,6 @@ def push_moment(force, height):
 
 class Go2WEnv(LeggedRobot):
     phase_guided = True  # Capability exposed to shared diagnostics.
-    wheel_geometry_enabled = True  # Shared ground-contact callback.
 
     @staticmethod
     def replay_observation_dim(saved, default):
@@ -435,7 +434,8 @@ class Go2WEnv(LeggedRobot):
             self.hip_loaded_ticks[env_ids] = 0
             self.hip_load_samples[env_ids] = 0
             for timer in (self.hip_error_ticks, self.hip_settle_ticks, self.catch_settle_ticks,
-                          self.recovery_ticks, self.posture_correction, self.balance_catch, self.recovering):
+                          self.recovery_ticks, self.relief_ticks, self.posture_correction, self.balance_catch,
+                          self.recovering, self.recovery_relief):
                 timer[env_ids] = 0
             if self.command_resampling_enabled and getattr(self, '_fixed_command', None) is None:
                 post_stand = env_ids[self.reset_kind[env_ids] != 0]
@@ -529,16 +529,27 @@ class Go2WEnv(LeggedRobot):
         self.reset_kind[env_ids] = kind
         source = torch.randint(len(self.reset_templates), (n,), device=self.device)
         residual = self.reset_templates[source]
-        hips = residual[:, self.hip_indices]
         # Preserve the measured four-leg stance and both side signs on each axle.
         scale = torch.empty(n, 2, device=self.device).uniform_(*cfg['hip_axle_scale'])
-        hips *= scale.repeat_interleave(2, dim=1)
+        residual[:, self.hip_indices] *= scale.repeat_interleave(2, dim=1)
+        residual *= (kind != 0)[:, None]
+        amplitude = self.cfg.init_state.joint_position_noise
+        if self.cfg.config_version >= 5 and amplitude:
+            legs = self.leg_action_indices
+            residual[:, legs] += torch.empty(n, len(legs), device=self.device).uniform_(-amplitude, amplitude)
+        hips = residual[:, self.hip_indices]
         side = torch.randint(4, (n, 1), device=self.device)
         challenge = torch.empty(n, 1, device=self.device).uniform_(*cfg['challenge_hip_rad'])
         selected = hips.gather(1, side)
         hips.scatter_(1, side, torch.where(kind[:, None] == 2, challenge * selected.sign(), selected))
         residual[:, self.hip_indices] = hips
-        return self.default_dof_pos + residual * (kind != 0)[:, None]
+        # Matched material comparisons request identical starts for named screen rows.
+        pairs = getattr(self, 'reset_pairs', None)
+        if pairs and len(env_ids) == self.num_envs and torch.equal(env_ids, self.all_env_ids):
+            source, target = zip(*pairs)
+            residual[list(target)] = residual[list(source)]
+            self.reset_kind[list(target)] = self.reset_kind[list(source)]
+        return self.default_dof_pos + residual
 
     def _init_buffers(self):
         super()._init_buffers()
@@ -553,9 +564,11 @@ class Go2WEnv(LeggedRobot):
             self.hip_settle_ticks = torch.zeros_like(self.reset_kind)
             self.catch_settle_ticks = torch.zeros_like(self.reset_kind)
             self.recovery_ticks = torch.zeros_like(self.reset_kind)
+            self.relief_ticks = torch.zeros_like(self.reset_kind)
             self.posture_correction = torch.zeros_like(self.reset_kind, dtype=torch.bool)
             self.balance_catch = torch.zeros_like(self.posture_correction)
             self.recovering = torch.zeros_like(self.posture_correction)
+            self.recovery_relief = torch.zeros(self.num_envs, device=self.device)
             self.hip_squared_load = torch.zeros(self.num_envs, len(self.hip_indices), device=self.device)
             self.hip_peak_load = torch.zeros_like(self.hip_squared_load)
             self.hip_loaded_ticks = torch.zeros_like(self.hip_squared_load, dtype=torch.long)
@@ -632,16 +645,15 @@ class Go2WEnv(LeggedRobot):
                 raise ValueError("Go2-W contact-height metadata requires equal wheel radii")
             self.cfg.asset.contact_height = radii[0]
 
-    def _update_wheel_support(self, contacts):
+    def _update_ground_contacts(self, contacts):
         from robot_gym.utils.diagnostics import summed_normal_force
 
         # This getter is already filtered to the ground. Count named links, not points.
         links = torch.cat((contacts['link_a'], contacts['link_b']), dim=1)
-        forces = torch.cat((contacts['force_a'], contacts['force_b']), dim=1)
         valid = torch.cat((contacts['valid_mask'], contacts['valid_mask']), dim=1)
         valid &= (links >= self.robot.link_start) & (links < self.robot.link_end)
         valid &= ~torch.isin(links, self.foot_link_indices)
-        load = contacts["normal_load"].repeat(1, 2) if "normal_load" in contacts else forces[..., 2].abs()
+        load = contacts["normal_load"].repeat(1, 2)
         valid &= load > self.cfg.rewards.contact_force_threshold
         self.nonfoot_ground_link_count = unique_contact_count(links, valid)
 
@@ -925,11 +937,19 @@ class Go2WEnv(LeggedRobot):
         rate = self.base_ang_vel[:, :2].norm(dim=1)
         quiet = (tilt < math.sin(c['tilt_exit_rad'])) & (rate < c['rate_exit_rad_s'])
         self.catch_settle_ticks = (self.catch_settle_ticks + 1) * quiet
-        self.balance_catch |= (tilt > math.sin(c['tilt_enter_rad'])) | (rate > c['rate_enter_rad_s'])
+        trigger = (tilt > math.sin(c['tilt_enter_rad'])) | (rate > c['rate_enter_rad_s'])
+        new_catch = trigger & ~self.balance_catch
+        self.balance_catch |= trigger
         self.balance_catch &= self.catch_settle_ticks < settle
         was_recovering = self.recovering
         self.recovering = self.posture_correction | self.balance_catch
         self.recovery_ticks = (self.recovery_ticks + 1) * self.recovering
+        self.recovery_relief = self.recovering.float()
+        if 'relief_period_s' in c:
+            # A fresh catch may reopen relief without restarting the command hold.
+            self.relief_ticks = torch.where(new_catch, 1, self.relief_ticks + 1) * self.recovering
+            elapsed = self.relief_ticks * self.dt / c['relief_period_s']
+            self.recovery_relief *= (2. - elapsed).clamp(0., 1.)
         if self.command_resampling_enabled and getattr(self, '_fixed_command', None) is None:
             # Give an ongoing zero-command correction up to 3 s, then observe the settled stop.
             extend = stand & self.recovering & (self.recovery_ticks <= math.ceil(3. / self.dt))
@@ -940,7 +960,7 @@ class Go2WEnv(LeggedRobot):
 
     def _phased_cost(self, cost):
         if hasattr(self, 'recovering'):
-            return cost * ~self.recovering
+            return cost * (1. - self.recovery_relief)
         return cost
 
     # Reward functions
@@ -994,7 +1014,7 @@ class Go2WEnv(LeggedRobot):
             hip = self.hip_indices
             scale = self.cfg.rewards.reference_pose['scales_rad']['hip']
             worst = (self.dof_pos[:, hip] - self.default_dof_pos[:, hip]).abs().amax(1)
-            cost = torch.where(self.recovering, cost * self.cfg.rewards.recovery['free_joint_fraction'], cost)
+            cost = torch.lerp(cost, cost * self.cfg.rewards.recovery['free_joint_fraction'], self.recovery_relief)
             # Keep worst-hip error expensive throughout a stand and charge time spent recovering.
             cost = cost + .5 * self._stand_mask() * huber(worst / scale) + .25 * self.recovering
         return cost
@@ -1003,7 +1023,7 @@ class Go2WEnv(LeggedRobot):
         # Suppress wheel spinning/slipping at rest, separately from body tracking.
         cost = self._stand_mask() * self.dof_vel[:, self.wheel_action_indices].square().mean(dim=1)
         if hasattr(self, 'recovering'):
-            cost = torch.where(self.recovering, self.cfg.rewards.recovery['wheel_rate_fraction'] * cost, cost)
+            cost = torch.lerp(cost, self.cfg.rewards.recovery['wheel_rate_fraction'] * cost, self.recovery_relief)
         return cost
 
     def _reward_contact_safety(self):
@@ -1015,10 +1035,14 @@ class Go2WEnv(LeggedRobot):
 
     def _reward_lateral_wheel_scrub(self):
         speed = getattr(self, 'wheel_contact_lateral_speed', self.wheel_center_lateral_speed)
-        return self._step_demand() * (self.loaded_wheels * speed.square()).mean(dim=1)
+        weight = self._step_demand()
+        if hasattr(self, 'posture_correction') and 'posture_scrub_fraction' in self.cfg.rewards.recovery:
+            correction = self.posture_correction * self.cfg.rewards.recovery['posture_scrub_fraction']
+            weight = torch.maximum(weight, correction) * (1. - self.balance_catch * self.recovery_relief)
+        return weight * (self.loaded_wheels * speed.square()).mean(dim=1)
 
     def _reward_insufficient_support(self):
-        required = 2 - self.recovering.long() if hasattr(self, 'recovering') else 2
+        required = 2 - self.recovery_relief if hasattr(self, 'recovering') else 2
         return torch.relu(required - (self.wheel_normal_force > 6).sum(dim=1)).square()
 
     def _reward_normalized_effort(self):

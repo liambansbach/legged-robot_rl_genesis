@@ -780,7 +780,8 @@ def rollout_precision(env, policy, schedule, sensor=False, rolling_phase_zero=Fa
                     "reset_buf", "episode_length_buf", "nonfoot_contact_count")}
                 if "wheel_center_lateral_speed" in state:
                     values["wheel_center_lateral_speed"] = state["wheel_center_lateral_speed"]
-                for key in ('recovering', 'wheel_contact_lateral_speed', 'base_clearance'):
+                for key in ('recovering', 'posture_correction', 'balance_catch',
+                            'wheel_contact_lateral_speed', 'base_clearance'):
                     if key in state:
                         values[key] = state[key]
                 if estimate_error is not None:

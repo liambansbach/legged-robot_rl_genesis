@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import os
 import copy
 import yaml
@@ -6,16 +8,14 @@ import torch
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Tuple, Type
+from typing import TYPE_CHECKING, Tuple, Type
 
 from rsl_rl.runners import OnPolicyRunner
 
 from robot_gym import ROBOT_GYM_ROOT_DIR
-from robot_gym.envs.base.base_task import BaseTask
-from robot_gym.envs.base.legged_robot_config import (
-    LeggedRobotCfg,
-    LeggedRobotCfgPPO,
-)
+if TYPE_CHECKING:
+    from robot_gym.envs.base.base_task import BaseTask
+    from robot_gym.envs.base.legged_robot_config import LeggedRobotCfg, LeggedRobotCfgPPO
 
 from robot_gym.utils.helpers import (
     get_args,

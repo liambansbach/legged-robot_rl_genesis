@@ -12,6 +12,37 @@ def should_export_policy(args):
     return args.export and not args.no_export
 
 
+def configure_play(cfg, args):
+    """Apply nominal dynamics and choose the terrain for interactive replay."""
+    saved_mode = cfg.terrain.mode
+    configure_nominal(cfg, args)
+    terrain, patch = getattr(args, "terrain", None), getattr(args, "terrain_patch", None)
+    if terrain == "plane" and patch:
+        raise ValueError("--terrain plane cannot be combined with --terrain_patch")
+    if terrain == "current" or (patch and saved_mode != "mild"):
+        current, _ = task_registry.get_cfgs(args.task)
+        cfg.terrain = current.terrain
+    else:
+        cfg.terrain.mode = terrain or saved_mode
+    if patch:
+        cfg.terrain.mode = "mild"
+        cfg.terrain.reset_patch = patch
+    cfg.terrain.curriculum = False
+
+
+def position_camera(env, follow):
+    """Center the view and mouse orbit on the first rendered robot after reset."""
+    viewer = env.sim.viewer
+    spawn = env.base_pos[0].detach().cpu().numpy() + env.sim.envs_offset[0]
+    with viewer.lock:
+        viewer.set_camera_pose(pos=spawn + env.cfg.viewer.pos, lookat=spawn)
+        # Genesis 1.4 moves the eye but leaves the mouse orbit pivot at its initial lookat.
+        trackball = viewer._pyrender_viewer._trackball
+        trackball._target = trackball._n_target = spawn.copy()
+    if follow:
+        viewer.follow_entity(env.robot)
+
+
 def play(args):
     manual = getattr(args, "manual_control", False)
     if manual and args.headless:
@@ -19,23 +50,24 @@ def play(args):
     if manual and any(getattr(args, f"command_{axis}", None) is not None for axis in ("vx", "vy", "yaw")):
         raise ValueError("--manual_control cannot be combined with fixed --command_vx/vy/yaw")
     cfg, train_cfg, checkpoint = task_registry.resolve_replay(args)
-    configure_nominal(cfg, args)
-    preview = getattr(args, "preview_terrain", None)
+    configure_play(cfg, args)
+    patch = getattr(args, "terrain_patch", None)
     if args.num_envs is not None:
         cfg.env.num_envs = args.num_envs
     else:
-        cfg.env.num_envs = 1 if manual or preview else min(cfg.env.num_envs, 5)
-    if preview:
-        current, _ = task_registry.get_cfgs(args.task)
-        cfg.terrain = current.terrain
-        cfg.terrain.mode = "mild"
-        cfg.terrain.reset_patch = preview
+        # Rendering several copies of a large heightfield at robot spacing overlaps the meshes.
+        cfg.env.num_envs = 1 if manual or cfg.terrain.mode != "plane" else min(cfg.env.num_envs, 5)
+    if patch:
         cfg.viewer.pos = (1.2, -2.4, 0.9)
     cfg.env.play_mode = True
     cfg.viewer.visualize_foot_contacts = False
     cfg.viewer.visualize_velocity_arrows = True
     cfg.viewer.ref_env = list(range(cfg.env.num_envs))
     cfg.viewer.print_debug_velocities = False
+    follow = getattr(args, "follow_camera", False)
+    if follow:
+        # Genesis follows physics coordinates. Render env 0 at its physics origin.
+        cfg.viewer.center_envs_at_origin = False
     env = None
     keyboard = None
     steps = None if manual and not args._steps_explicit else args.steps
@@ -49,16 +81,16 @@ def play(args):
             print(f"Manual limits [vx m/s, vy m/s, yaw rad/s]: {limits}", flush=True)
         env, _ = task_registry.make_env(args.task, args=args, env_cfg=cfg,
                                         initial_command=(0.0, 0.0, 0.0) if manual else None)
-        if (manual or preview) and not args.headless:
+        if (manual or patch) and not args.headless:
             env.sim.viewer.realtime_factor = 1.0  # Reuse Genesis's physics-step pacing.
         configure_fixed_command(env, args)
         env.reset()
-        if preview:
+        if not args.headless:
+            position_camera(env, follow)
+        if patch:
             normal = env.terrain_surface(env.base_pos[:1, :2])[1][0]
             slope = torch.rad2deg(torch.atan2(-normal[:2], normal[2])).tolist()
-            print(f"Terrain: {preview}, slope at spawn (world X, Y): {slope[0]:+.2f}, {slope[1]:+.2f} deg", flush=True)
-            if not args.headless:
-                env.sim.viewer.follow_entity(env.robot)
+            print(f"Terrain: {patch}, slope at spawn (world X, Y): {slope[0]:+.2f}, {slope[1]:+.2f} deg", flush=True)
         runner, _ = task_registry.make_alg_runner(env, args=args, train_cfg=train_cfg, save_config=False)
         from robot_gym.utils.velocity_estimator import inference_policy
         policy = inference_policy(runner, env, getattr(args, "velocity_source", None))

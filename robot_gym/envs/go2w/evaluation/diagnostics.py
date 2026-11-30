@@ -183,13 +183,10 @@ class ReferenceCapture(PhysicsDiagnostics):
         inverse[..., 1:] *= -1
         pos = r.get_links_pos(e.foot_link_indices_local)
         wheel_quat = r.get_links_quat(e.foot_link_indices_local)
-        contacts = r.get_contacts(exclude_self_contact=True, with_entity=e.ground_floor_entity, is_padded=True)
+        contacts = e.ground_contacts()
         links = torch.cat((contacts["link_a"], contacts["link_b"]), dim=1)
         valid = torch.cat((contacts["valid_mask"], contacts["valid_mask"]), dim=1)
-        if getattr(e, 'wheel_contact_lateral_speed', None) is not None:
-            contacts["normal_load"] = (contacts["force_a"] * contacts["normal"]).sum(dim=-1).abs()
-        force = (contacts["normal_load"].repeat(1, 2) if "normal_load" in contacts else
-                 torch.cat((contacts["force_a"], contacts["force_b"]), dim=1)[..., 2].abs())
+        force = contacts["normal_load"].repeat(1, 2)
         robot_side = (links >= r.link_start) & (links < r.link_end)
         wheel_side = (links[..., None] == e.foot_link_indices).any(dim=-1)
         targets = (e.applied_actions * e.action_scale).clone()

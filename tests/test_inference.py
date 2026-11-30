@@ -276,6 +276,85 @@ class InferenceTests(unittest.TestCase):
         np.testing.assert_allclose(stats["rmse_vx_vy_yaw"], [0, .1, 0], atol=1e-12)
         self.assertEqual(len(stats["std_six_axes"]), 6)
 
+    def test_unphased_steps_require_continuous_geometric_unload_and_recontact(self):
+        from robot_gym.envs.go2w.evaluation.recovery import physical_steps
+        n = 14
+        load = np.full((n, 4), 12.)
+        load[2:4, 0] = 4.       # Posture step; reload above 8 N.
+        load[4, 0] = 9.
+        load[6:9, 1] = 4.       # Catch while a prescribed swing is absent.
+        load[2:5, 2] = [4, 7, 4]   # Two isolated low samples.
+        load[7:10, 2] = [4, 4, 7]  # 8 mm reached only after unloading.
+        load[:2, 3] = 2.
+        load[-2:, 3] = 2.       # Left/right censored.
+        clearance = np.full_like(load, .012)
+        clearance[7:9, 2] = .003
+        data = dict(wheel_normal_force=load, wheel_clearance=clearance,
+                    wheel_center_body=np.zeros((n, 4, 3)), commands=np.zeros((n, 3)),
+                    posture_correction=np.arange(n) == 3, balance_catch=np.arange(n) == 7)
+        events = physical_steps(data, .02)
+        steps = [e for e in events if e['step']]
+        self.assertEqual([(e['wheel'], e['posture'], e['catch'], e['zero_command']) for e in steps],
+                         [('FL', True, False, True), ('FR', False, True, True)])
+        self.assertEqual(steps[0]['recontact_n'], 9.)
+        self.assertEqual([e['wheel'] for e in events if e['censored']], ['RR', 'RR'])
+
+    def test_sustained_stand_requires_motion_posture_and_balance_to_settle(self):
+        from robot_gym.envs.go2w.evaluation.recovery import stand_outcome
+        n = 30
+        speed = np.zeros((n, 3))
+        rates = np.zeros((n, 3))
+        rpy = np.zeros((n, 3))
+        rpy[:, 1] = np.deg2rad(4)
+        hip = np.zeros((n, 4))
+        gate = np.zeros(n, dtype=bool)
+        limits = dict(hip_exit_rad=.06, tilt_exit_rad=.13, rate_exit_rad_s=.35)
+        def result(censored=False):
+            return stand_outcome(speed, rates, rpy, hip, gate, limits, .02, censored)
+        self.assertTrue(result()['settled_at_end'])
+        hip[-13, 0] = .08
+        self.assertFalse(result()['settled_at_end'])
+        hip[-13, 0] = 0.
+        gate[-14] = True
+        self.assertAlmostEqual(result()['sustained_settle_after_s'], .36)
+        self.assertFalse(result(censored=True)['settled_at_end'])
+        speed[-1, 0] = .03
+        self.assertFalse(result()['settled_at_end'])
+
+    def test_recovery_screen_counts_cross_segment_steps_and_censors_a_fall(self):
+        from robot_gym.envs.go2w.evaluation.recovery import case_metrics
+        n = 40
+        data = {key: np.zeros((n, 1, width)) for key, width in (
+            ('wheel_normal_force', 4), ('wheel_clearance', 4), ('wheel_contact_lateral_speed', 4),
+            ('commands', 3), ('desired_swing', 4), ('base_lin_vel', 3), ('base_ang_vel', 3),
+            ('base_pos', 3), ('rpy', 3), ('dof_pos', 16), ('dof_vel', 16),
+            ('applied_actions', 16), ('raw_actions', 16), ('torques', 16))}
+        data.update({key: np.zeros((n, 1)) for key in ('valid', 'phase', 'posture_correction',
+                    'balance_catch', 'recovering', 'failure', 'fallen', 'nonfinite', 'base_clearance')})
+        data['valid'][:] = 1
+        data['phase'][10:20] = 1
+        data['phase'][20:] = 2
+        data['wheel_center_body'] = np.zeros((n, 1, 4, 3))
+        data['wheel_normal_force'][:] = 30.
+        data['wheel_normal_force'][8:11, 0, 0] = 0.
+        data['wheel_clearance'][8:11, 0, 0] = .009
+        data['posture_correction'][8:11] = data['recovering'][8:11] = 1
+        data['wheel_normal_force'][-4:-1, 0, 1] = 0.
+        data['wheel_clearance'][-4:-1, 0, 1] = .009
+        data['failure'][-1] = data['fallen'][-1] = 1
+        limits = dict(hip_exit_rad=.06, tilt_exit_rad=.13, rate_exit_rad_s=.35)
+        env = SimpleNamespace(hip_indices=[0, 4, 8, 12], wheel_action_indices=[3, 7, 11, 15],
+                              default_dof_pos=torch.zeros(1, 16), action_scale=torch.ones(1, 16), dt=.02,
+                              cfg=SimpleNamespace(rewards=SimpleNamespace(recovery=limits)))
+        result = case_metrics(data, env, 0, dict(q=np.zeros((1, 16)), pos=np.zeros((1, 3))))
+        self.assertEqual(result['takeover']['completed_zero_command_steps'], 1)
+        self.assertEqual(result['takeover']['posture_correction_steps'], 1)
+        self.assertEqual(result['command']['completed_steps'], 0)
+        self.assertEqual(result['release']['censored_unloads'], 1)
+        self.assertEqual(result['release']['completed_steps'], 0)
+        self.assertTrue(result['stand_outcome']['censored'])
+        self.assertFalse(result['stand_outcome']['settled_at_end'])
+
     def test_lateral_windows_displacement_clearance_and_contact_transitions(self):
         data = np.zeros((150, 2, 19))
         data[:50, 0, 4], data[50:100, 0, 4], data[100:, 0, 4] = 0.2, 0.04, 0.001

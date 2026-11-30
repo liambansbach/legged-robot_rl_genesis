@@ -45,6 +45,20 @@ different robot. Recover incompatible older policies **with their matching code
 and assets** at `7d1f87c87fe1b190b4278fe870c69d6c652a3ce5` or their recorded
 historical revision. The diagnostic geometry test retains its reference model.
 
+## Quiet sensor recording
+
+[`config/quiet_50hz.npz`](config/quiet_50hz.npz) is the original `traces/quiet_50hz.npz` from the November 2026 Go2-W Sim2Real audit (SHA-256 `a90fa68aaf0b1f210fa3c8ff29c0338d80f5e601f4e6568f8d1d2586b460675b`). The audit's `scripts/standing_evidence.py` selected the most recent Unitree LowState message at each 20 ms grid point. Times below are seconds from the start of each recording.
+
+| NPZ prefix | Recording | Quiet interval | Samples |
+|---|---|---|---:|
+| `incident` | 25 Nov 2026, robot folded before stand-up and the Policy 001 handover | [5, 20) s | 750 |
+| `june` | 23 Jun 2026, mapping recording | [2, 8) s | 300 |
+| `july` | 2 Jul 2026, domain recording | [12.5, 17.5) s | 250 |
+
+Each prefix has `_sample_s` and `_state_s` (grid time and selected state time), `_q` and `_dq` (16 motor positions in rad and velocities in rad/s), IMU `_gyro` (rad/s), `_acc` (m/s²), `_quat` (wxyz) and `_gravity` (world down expressed in body axes, unit length). Motor columns are hip, thigh and calf for FR, FL, RR and RL, followed by the four wheels in that same leg order.
+
+Training maps motors by name. It samples a session median for gyro bias and replays synchronized, linearly detrended residuals from the folded interval. The intervals measure quiet-state scatter and temporal correlation. The additional speed-dependent encoder uncertainty is a bounded training assumption. [Sensor model](../../../robot_gym/envs/go2w/sensors.py)
+
 Both retained models use the same 13 mesh files in `dae/`; none was removed.
 Case-sensitive names, relative references and authored attribution are retained.
 The current portable policy includes that complete dependency closure.

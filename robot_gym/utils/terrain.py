@@ -31,31 +31,38 @@ class TerrainSpec:
     surface: Any
     subterrain_types: Optional[List[List[str]]] = None
     metadata: Optional[Dict[str, Any]] = None
+    spawn_centers: Optional[Dict[str, Tuple[float, float]]] = None
+    spawn_probabilities: Optional[List[float]] = None
 
 
-# World coordinates on the shared field. Each Genesis environment has its own robot.
-MILD_STARTS = {
-    "flat": (0, 0), "uneven": (32, 0),
-    "uphill": (56, 0), "downhill": (72, 0),
-    "left_high": (112, -8), "right_high": (112, 8),
-}
+MILD_PATCHES = ("flat", "uneven", "uphill", "downhill", "left_high", "right_high")
 
 
 def mild_heightfield(cfg):
-    """Continuous flat, smooth uneven, and signed longitudinal/transverse ramp patches."""
+    """Build the connected strips and return their spawn centers in world XY."""
     spacing = float(cfg.horizontal_scale)
-    if spacing <= 0 or cfg.relief_m < 0 or not 0 <= cfg.ramp_degrees < 45:
-        raise ValueError("Invalid mild terrain spacing, relief or ramp angle")
-    x = np.arange(-24., 136. + spacing / 2, spacing)[:, None]
-    y = np.arange(-24., 24. + spacing / 2, spacing)[None, :]
+    length, width = getattr(cfg, "patch_size_m", (32., 48.))  # Implicit dimensions of saved schema-4 mild fields.
+    if not (spacing > 0 and length / 4 >= spacing and width / 6 >= spacing
+            and np.isfinite([length, width, cfg.relief_m]).all() and cfg.relief_m >= 0 and 0 <= cfg.ramp_degrees < 45):
+        raise ValueError("Invalid mild terrain patch size, grid spacing, relief or ramp angle")
+    uneven, ridge = length, 2 * length
+    ramp_end = ridge + length / 2
+    # Even on wide fields the transition to the cross-slope stays within the requested grade.
+    blend_length = max(.75 * length, np.pi * width / 8)
+    cross = ramp_end + blend_length + length / 4
+    origin = (-.75 * length, -.5 * width, 0.)
+    x = np.arange(origin[0], cross + .75 * length + spacing / 2, spacing)[:, None]
+    y = np.arange(origin[1], origin[1] + width + spacing / 2, spacing)[None, :]
+    centers = ((0., 0.), (uneven, 0.), (ridge - length / 4, 0.), (ridge + length / 4, 0.),
+               (cross, -width / 6), (cross, width / 6))
     slope = np.tan(np.deg2rad(cfg.ramp_degrees))
     # Taper the ends of the uneven strip so every patch joins at the same elevation.
-    taper = np.clip((16 - abs(x - 32)) / 2, 0, 1)
+    taper = np.clip((length / 2 - abs(x - uneven)) / (length / 16), 0, 1)
     height = cfg.relief_m * taper * (.6 * np.sin(1.1*x + .6*y) + .4 * np.cos(.7*x - 1.2*y))
-    height += slope * np.maximum(16 - abs(x - 64), 0)
-    blend = np.sin(np.clip((x - 80) / 24, 0, 1) * np.pi/2)
-    height += slope * blend * (12 - abs(y))
-    return height.astype(np.float32), (-24., -24., 0.)
+    height += slope * np.maximum(length / 2 - abs(x - ridge), 0)
+    blend = np.sin(np.clip((x - ramp_end) / blend_length, 0, 1) * np.pi/2)
+    height += slope * blend * (width / 4 - abs(y))
+    return height.astype(np.float32), origin, dict(zip(MILD_PATCHES, centers))
 
 
 def heightfield_surface(xy, heights, origin, spacing):
@@ -259,10 +266,12 @@ def build_terrain_spec(cfg) -> TerrainSpec:
         fractions = list(cfg.spawn_fractions)
         if len(fractions) != 3 or min(fractions) < 0 or not np.isclose(sum(fractions), 1.):
             raise ValueError("Expected flat, uneven and ramp reset fractions summing to one")
-        heights, pos = mild_heightfield(cfg)
+        heights, pos, centers = mild_heightfield(cfg)
         morph = gs.morphs.Terrain(height_field=heights, horizontal_scale=cfg.horizontal_scale,
                                   vertical_scale=1., pos=pos, name=None)
-        return TerrainSpec("mild", morph, ground_surface, metadata={"mode": "mild", "pos": pos})
+        flat, uneven, ramp = fractions
+        return TerrainSpec("mild", morph, ground_surface, metadata={"mode": "mild", "pos": pos},
+                           spawn_centers=centers, spawn_probabilities=[flat, uneven] + [ramp / 4] * 4)
 
     # ------------------------------------------------------------------
     # 1) Simple infinite plane

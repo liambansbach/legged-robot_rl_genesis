@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import numpy as np
 
 from robot_gym.envs.base.base_config import BaseConfig
+from robot_gym.envs.base.legged_robot_config import LeggedRobotCfg
 from .straight_motion import CRITIC_REFERENCE_FIELDS
 
 
@@ -168,7 +169,7 @@ class GO2WCfg(BaseConfig):
         armature_range = [0.005, 0.02]
         com_shift_range = [-0.015, 0.015]
         friction_links = ['FL_foot', 'FR_foot', 'RL_foot', 'RR_foot']
-        friction_range = [0.6, 1.2]
+        friction_range = [0.6, 1.4]
         kd_scale_range = [0.85, 1.15]
         kp_scale_range = [0.85, 1.15]
         push_duration_range_s = [0.1, 0.2]
@@ -204,8 +205,9 @@ class GO2WCfg(BaseConfig):
     class init_state:
         angular_velocity_noise = 0.
         default_joint_angles = joint_reference()  # FL/FR/RL/RR all use JOINT_REFERENCE above.
-        joint_position_noise = 0.0
-        joint_velocity_noise = 0.
+        # Bounded physical reset variation (rad and rad/s), separate from encoder noise.
+        joint_position_noise = 0.004
+        joint_velocity_noise = 0.025
         linear_velocity_noise = 0.
         orientation_noise = [0.015, 0.035, math.pi]
         stand_reset = {
@@ -218,7 +220,7 @@ class GO2WCfg(BaseConfig):
                     (-.0550, -.02620, -.0670), (+.0592, -.02580, -.0675),
                     (-.1622, -.05220, -.1250), (+.1673, -.05215, -.1244)),
             },
-            'hip_axle_scale': [.9, 1.06],
+            'hip_axle_scale': [.9, 1.05],
             'challenge_hip_rad': [.20, .30],
         }
         pos = [0.0, 0.0, _REFERENCE_HEIGHT + SPAWN_CLEARANCE]
@@ -302,6 +304,7 @@ class GO2WCfg(BaseConfig):
             'tilt_enter_rad': .18, 'tilt_exit_rad': .13,
             'rate_enter_rad_s': .85, 'rate_exit_rad_s': .35, 'settle_s': .20,
             'free_joint_fraction': .10, 'wheel_rate_fraction': .05,
+            'posture_scrub_fraction': .35, 'relief_period_s': .8,
             'hip_load_threshold_nm': 10.,  # Descriptive load-duration threshold.
         }
         class scales:
@@ -364,11 +367,8 @@ class GO2WCfg(BaseConfig):
         pitch_threshold = 0.5235987755982988
         roll_threshold = 0.5235987755982988
 
-    class terrain:
-        border_flat = False
-        color = [0.18, 0.18, 0.21]
-        curriculum = False
-        heightfield = None
+    class terrain(LeggedRobotCfg.terrain):
+        patch_size_m = [32., 48.]
         horizontal_scale = 0.8
         mixed = {
             'options': ['flat_terrain', 'random_uniform_terrain', 'wave_terrain', 'pyramid_sloped_terrain', 'pyramid_stairs_terrain', 'stepping_stones_terrain', 'fractal_terrain'],
@@ -378,44 +378,7 @@ class GO2WCfg(BaseConfig):
         spawn_fractions = [0.8, 0.1, 0.1]  # Flat, smooth uneven, signed ramps.
         relief_m = 0.01
         ramp_degrees = 4.
-        n_subterrains = [7, 7]
         name = 'go2w_training_terrain'
-        options = ['plane',
-         'flat_terrain',
-         'random_uniform_terrain',
-         'pyramid_sloped_terrain',
-         'discrete_obstacles_terrain',
-         'wave_terrain',
-         'pyramid_stairs_terrain',
-         'stepping_stones_terrain',
-         'fractal_terrain',
-         'mixed']
-        pos = None
-        probs = [0.25, 0.05, 0.1, 0.15, 0.1, 0.15, 0.15, 0.05, 0.05, 0.0]
-        randomize = False
-        spawn_flat_radius_sub = 0
-        subterrain_size = [4.0, 4.0]
-        terrain_kwargs = {
-            'discrete_obstacles_terrain': {'max_height': 0.05, 'max_size': 1.0, 'min_size': 0.25, 'num_rects': 5},
-            'flat_terrain': {},
-            'fractal_terrain': {'levels': 8, 'scale': 3.5},
-            'pyramid_sloped_terrain': {'slope': 0.25},
-            'pyramid_stairs_terrain': {'step_height': -0.075, 'step_width': 0.5},
-            'random_uniform_terrain': {
-                'downsampled_scale': 0.5,
-                'max_height': 0.05,
-                'min_height': -0.04,
-                'step': 0.01,
-            },
-            'stepping_stones_terrain': {
-                'max_height': 0.04,
-                'platform_size': 0.0,
-                'stone_distance': 0.075,
-                'stone_size': 0.5,
-            },
-            'wave_terrain': {'amplitude': 0.06, 'num_waves': 2.0},
-        }
-        vertical_scale = 0.005
 
     training_resume = None
     class viewer:
@@ -431,7 +394,7 @@ class GO2WCfg(BaseConfig):
         visualize_foot_contacts = False
         visualize_velocity_arrows = False
 
-    config_version = 4  # Post-stand recovery and terrain-relative supervision; same actor.
+    config_version = 5  # Varied handovers and time-limited recovery relief; same actor inputs.
 
 
 class GO2WCfgPPO(BaseConfig):
@@ -526,8 +489,7 @@ def add_arguments(parser):
 def restore_saved_config(saved):
     """Restore complete supported settings, never fill missing physics with defaults.
 
-    Schema2 uses Gaussian precision; schema3 uses absolute-exponential precision.
-    Earlier actor/critic schemas require their historical source checkout.
+    Preserve the saved precision kernel, handover sampler and recovery objective.
     """
     from robot_gym.utils.helpers import class_to_dict
 
@@ -545,28 +507,39 @@ def restore_saved_config(saved):
 
     # Older saved configurations predate exactly these optional settings.
     # Their absence keeps the original simulator and observation behavior.
-    stage_fields = {
+    introduced = {4: {
         "env_cfg.init_state.stand_reset", "env_cfg.rewards.recovery", "env_cfg.noise.quiet_trace",
         "env_cfg.terrain.spawn_fractions", "env_cfg.terrain.relief_m", "env_cfg.terrain.ramp_degrees",
         "env_cfg.domain_rand.push_height_range_m", "env_cfg.commands.sampling.mixed_wheel_budget_m_s",
         "env_cfg.commands.sampling.release_probability", "env_cfg.commands.sampling.wheel_half_track_m",
-    } if env["config_version"] < 4 else set()
+    }, 5: {
+        "env_cfg.rewards.recovery.posture_scrub_fraction", "env_cfg.rewards.recovery.relief_period_s",
+        "env_cfg.terrain.patch_size_m",
+    }}
+    excluded = {field: version for version, fields in introduced.items() if env["config_version"] < version
+                for field in fields}
 
     def restore(template, values, path):
         result = SimpleNamespace()
         for key in class_to_dict(template):
             shape = getattr(template, key)
-            if f"{path}.{key}" in stage_fields:
+            field = f"{path}.{key}"
+            if field in excluded:
                 if key in values:
-                    raise ValueError(f"{path}.{key} requires Go2-W schema 4")
+                    raise ValueError(f"{field} requires Go2-W schema {excluded[field]}")
                 continue
             if key not in values:
                 raise ValueError(f"Incomplete saved Go2-W config: missing {path}.{key}")
             value = values[key]
+            if field == "env_cfg.terrain.terrain_kwargs":
+                # Saved robot-specific terrain dictionaries may include extra Genesis generators.
+                shape = class_to_dict(shape)
             if isinstance(shape, dict) and isinstance(value, dict):
-                if any(f"{path}.{key}.{field}" in stage_fields for field in value):
-                    raise ValueError(f"New fields in {path}.{key} require Go2-W schema 4")
-                missing = {f"{path}.{key}.{field}" for field in shape.keys() - value.keys()} - stage_fields
+                for subkey in value:
+                    child = f"{field}.{subkey}"
+                    if child in excluded:
+                        raise ValueError(f"{child} requires Go2-W schema {excluded[child]}")
+                missing = {f"{field}.{subkey}" for subkey in shape.keys() - value.keys()} - excluded.keys()
                 if missing:
                     raise ValueError(f"Incomplete saved Go2-W config: missing fields {sorted(missing)}")
             if hasattr(shape, "__dict__"):
@@ -580,7 +553,7 @@ def restore_saved_config(saved):
 
 def validate_schema(saved):
     version = saved.get('config_version')
-    if version not in (2, 3, 4):
+    if version not in (2, 3, 4, 5):
         raise ValueError("Go2-W training schema changed: use the checkpoint's historical source checkout; old rewards/critic inputs will not be replaced by current defaults")
     kernel = saved.get('rewards', {}).get('common_tracking', {}).get('precision_kernel')
     if (version == 2 and kernel not in (None, 'gaussian')
