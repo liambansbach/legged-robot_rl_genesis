@@ -17,7 +17,9 @@ def configure_nominal(cfg, args):
     for name in ("joint_position_noise", "joint_velocity_noise", "linear_velocity_noise", "angular_velocity_noise"):
         setattr(cfg.init_state, name, 0.0)
     cfg.init_state.orientation_noise = (0.0, 0.0, 0.0)
-    task_registry.get_task_class(args.task).configure_evaluation(cfg, args)
+    configure_task = getattr(task_registry.get_task_class(args.task), "configure_evaluation", None)
+    if configure_task:
+        configure_task(cfg, args)
 
 
 def configure_fixed_command(env, args):

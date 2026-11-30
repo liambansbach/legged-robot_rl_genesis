@@ -1,6 +1,7 @@
 """Focused causal-history, native PPO and deployment-contract regressions."""
 
 import copy
+import importlib.util
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -26,6 +27,7 @@ def fake_env(n=4):
         obs_scales=SimpleNamespace(lin_vel=2., ang_vel=.25, dof_pos=1., dof_vel=.05),
         commands_scale=torch.tensor([2., 2., .25]), dt=.02)
     env.spec = Go2WEnv.velocity_estimator_spec(env)
+    env.num_privileged_obs = env.cfg.env.num_privileged_obs
     return env
 
 
@@ -33,7 +35,7 @@ def algorithm(stage='warmup'):
     env = fake_env()
     c = default_config()
     c.update(stage=stage, hidden_dims=[16], gradient_steps=1, batch_size=8)
-    obs = TensorDict(dict(policy=torch.randn(4, 58), critic=torch.randn(4, 65),
+    obs = TensorDict(dict(policy=torch.randn(4, 58), critic=torch.randn(4, env.num_privileged_obs),
         estimator_history=torch.randn(4, 5, 55), velocity_target=torch.randn(4, 3)), batch_size=[4])
     cfg = class_to_dict(GO2WCfgPPO())
     cfg.update(cfg.pop('runner'))
@@ -117,8 +119,7 @@ class VelocityEstimatorTests(unittest.TestCase):
                     "--load_run", str(run), "--checkpoint", "1499", "--estimator_init"]):
                 args = get_args()
                 cfg, training = task_registry.get_cfgs(task)
-                update_cfg_from_args(cfg, training, args)
-                update_cfg_from_args(cfg, None, args)  # Environment construction repeats CLI overrides.
+                cfg, training = update_cfg_from_args(cfg, training, args)
                 self.assertEqual(cfg.env.num_privileged_obs, cfg.env.num_observations)
                 self.assertEqual(training.runner.obs_groups, {"actor": ["policy"], "critic": ["critic"]})
                 self.assertTrue(enabled(cfg))
@@ -197,11 +198,6 @@ class VelocityEstimatorTests(unittest.TestCase):
         torch.testing.assert_close(a, b)
         torch.testing.assert_close(v, w)
         self.assertLessEqual(float(a.detach().abs().max()), 1.)
-        from robot_gym.envs.go2w.evaluation.evaluate import validate_velocity_mode
-        for mode in ('bank', 'equilibrium', 'precision_dr', 'transfer_screen'):
-            self.assertEqual(validate_velocity_mode(env.cfg, SimpleNamespace(eval_mode=mode)), 'estimated')
-        with self.assertRaisesRegex(ValueError, 'phase counterfactuals'):
-            validate_velocity_mode(env.cfg, SimpleNamespace(eval_mode='sensor_sustained'))
 
     def test_stop_metric_definitions_and_reset_censoring(self):
         from robot_gym.envs.go2w.evaluation.estimator import stop_metrics
@@ -272,7 +268,37 @@ class VelocityEstimatorTests(unittest.TestCase):
             new, _ = alg.velocity_input(obs['estimator_history'])
             torch.testing.assert_close(alg.transition.observations['policy'], new)
 
-    def test_export_graph_onnx_and_torchscript(self):
+    def test_export_from_source_archive_matches_eager(self):
+        import json
+        from unittest.mock import patch
+        from robot_gym.utils.diagnostics import source_identity
+        from robot_gym.utils.export import export_policy
+        from robot_gym.utils.velocity_estimator import deployment_policy
+
+        env, obs, alg = algorithm()
+        env.cfg.velocity_estimator = default_config()
+        env.cfg.control.armature = None
+        env.action_scale = torch.ones(1, env.num_actions)
+        env.default_dof_pos = torch.zeros_like(env.action_scale)
+        env.base_p_gains = env.base_d_gains = env.torque_limits = env.dof_vel_limits = env.action_scale[0]
+        env.export_metadata = lambda: {}
+        env.velocity_estimator_spec = lambda: env.spec
+        runner = SimpleNamespace(alg=alg)
+        with TemporaryDirectory() as folder:
+            path = Path(folder)
+            with patch("robot_gym.utils.diagnostics.source_identity", return_value=source_identity(path)):
+                export_policy(runner, env, path)
+            contract = json.loads((path / "contract.json").read_text())
+            self.assertIsNone(contract["source_head"])
+            self.assertIsNone(contract["source_dirty"])
+            self.assertEqual(len(contract["source_python_tree_sha256"]), 64)
+            model = torch.jit.load(str(path / "estimated_policy.pt"))
+            history = obs["estimator_history"]
+            torch.testing.assert_close(model(history), deployment_policy(runner, env)(history))
+
+    @unittest.skipUnless(importlib.util.find_spec("onnx") and importlib.util.find_spec("onnxruntime"),
+                         "ONNX parity needs requirements-export.txt")
+    def test_onnx_matches_eager(self):
         from robot_gym.utils.export import validate_onnx
         _, obs, alg = algorithm()
         model = EstimatedPolicy(alg.velocity_input, alg.actor.as_jit(), 1.).eval()
@@ -284,7 +310,6 @@ class VelocityEstimatorTests(unittest.TestCase):
                 dynamic_axes={'history': {0: 'batch'}, 'clipped_actions': {0: 'batch'}, 'velocity_m_s': {0: 'batch'}})
             report = validate_onnx(model, filename, history.numpy())
             self.assertEqual(report['samples'], 4)
-            torch.testing.assert_close(torch.jit.script(model)(history), model(history))
 
     def test_portable_clock_and_history(self):
         from robot_gym.utils.deployment_history import PolicyHistory, phase_features

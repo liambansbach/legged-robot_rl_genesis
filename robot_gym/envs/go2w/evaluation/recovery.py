@@ -8,7 +8,6 @@ from robot_gym.utils.helpers import set_seed
 from robot_gym.utils.velocity_estimator import enabled, inference_policy
 from ..go2w_config import GO2WCfg
 from ..go2w_env import push_moment
-from .diagnostic_bank import rollout_precision
 from .diagnostics import loaded_properties
 from .evaluate import swing_events
 
@@ -147,6 +146,8 @@ def case_metrics(data, env, i, start):
                      recovery_s=float(recover.sum()*env.dt),
                      posture_correction_s=float(d['posture_correction'][use].sum()*env.dt),
                      catching_s=float(d['balance_catch'][use].sum()*env.dt))
+        if 'catch_outside_disturbance' in d:
+            stats['catch_outside_disturbance_s'] = float(d['catch_outside_disturbance'][use].sum()*env.dt)
         if 'estimator_error_m_s' in d:
             err = d['estimator_error_m_s'][use]
             stats['estimator_bias_m_s'] = err.mean(0).tolist()
@@ -201,6 +202,59 @@ def case_metrics(data, env, i, start):
     return result
 
 
+def rollout(env, policy, schedule, phase_start):
+    """Policy-rate tensor capture; terminal rows retained, later rows explicitly invalid."""
+    rows, layout = [], {}
+    active = torch.ones(env.num_envs, dtype=torch.bool, device=env.device)
+    episode = env.episode_length_buf.clone()
+    step = 0
+    with torch.no_grad():
+        for phase, (seconds, command) in enumerate(schedule):
+            phase_start(phase)
+            for _ in range(round(seconds / env.dt)):
+                env.set_commands(command)
+                env.compute_observations()
+                observation = env.get_observations()
+                raw = policy(observation)
+                estimate_error = None
+                if getattr(env, 'velocity_source', None) == 'estimated':
+                    estimate_error = env.estimated_velocity - observation['velocity_target']
+                finite_policy = torch.isfinite(raw).all(dim=1)
+                # A nonfinite proposal is censored before it can enter the solver.
+                env.step(torch.where(finite_policy[:, None], raw, torch.zeros_like(raw)))
+                state = env.transition_state
+                keys = ("commands", "base_pos", "base_lin_vel", "base_ang_vel", "rpy", "dof_pos", "dof_vel",
+                        "torques", "applied_actions", "wheel_normal_force", "wheel_clearance", "wheel_center_body",
+                        "posture_correction", "balance_catch", "recovering", "base_clearance", "desired_swing",
+                        "wheel_contact_lateral_speed", "fallen", "nonfoot_contact_count")
+                values = {key: state[key] for key in keys}
+                if "catch_outside_disturbance" in state:
+                    values["catch_outside_disturbance"] = state["catch_outside_disturbance"]
+                if estimate_error is not None:
+                    values["estimator_error_m_s"] = estimate_error
+                finite = torch.stack([torch.isfinite(v).reshape(env.num_envs, -1).all(1) for v in values.values()]).all(0) & finite_policy
+                reset = state["reset_buf"].bool() | (state["episode_length_buf"] != episode + step + 1)
+                failed = ~finite | reset | state["fallen"].bool() | (state["nonfoot_contact_count"] > 0)
+                values.update(raw_actions=raw, valid=active.clone(), failure=active & failed,
+                              nonfinite=~finite, phase=env.commands.new_full((env.num_envs,), phase))
+                if not layout:
+                    offset = 0
+                    for key, value in values.items():
+                        width = value[0].numel()
+                        layout[key] = (offset, offset + width, tuple(value.shape[1:]))
+                        offset += width
+                rows.append(torch.cat([v.reshape(env.num_envs, -1).float() for v in values.values()], dim=1))
+                active &= ~failed
+                step += 1
+                if not bool(active.any()):
+                    break
+            if not bool(active.any()):
+                break
+    packed = torch.stack(rows).cpu().numpy()
+    return {key: packed[:, :, a:b].reshape((len(rows), env.num_envs, *shape))
+            for key, (a, b, shape) in layout.items()}
+
+
 def evaluate_recovery(env, runner, args, out):
     names, kinds, terrain, friction, command = zip(*CASES)
 
@@ -230,6 +284,7 @@ def evaluate_recovery(env, runner, args, out):
                   settle_definition="Uninterrupted final 250 ms within the hip/tilt/rate exit limits, planar speed "
                                     "at most 0.02 m/s, yaw rate at most 0.03 rad/s and both recovery flags clear.",
                   results={})
+    first = None
     for source in sources:
         set_seed(report['seed'])
         env.set_fixed_command((0., 0., 0.))
@@ -243,9 +298,10 @@ def evaluate_recovery(env, runner, args, out):
             initial.append(env.sensor_history.history)
         initial = torch.cat([v.flatten(1) for v in initial], dim=1)
         torch.testing.assert_close(initial[pair[0]], initial[pair[1]], rtol=0, atol=0)
-        if report['results']:
+        if first is None:
+            first = initial
+        else:
             torch.testing.assert_close(initial, first, rtol=0, atol=0)
-        first = initial
         ratios = tensor(friction).float()[:, None].expand(-1, 4)
         env.robot.set_friction_ratio(ratios, env.foot_link_indices_local)
         actual = loaded_properties(env)['effective_friction']
@@ -253,7 +309,7 @@ def evaluate_recovery(env, runner, args, out):
         report['wheel_friction_readback'] = actual[:, 0].tolist()
         start = dict(pos=env.base_pos.cpu().numpy().copy(), q=env.dof_pos.cpu().numpy().copy())
         policy = inference_policy(runner, env, source)
-        data = rollout_precision(env, policy, schedule, phase_start=apply_push)
+        data = rollout(env, policy, schedule, phase_start=apply_push)
         report['results'][source] = {name: case_metrics(data, env, i, start) for i, name in enumerate(names)}
     write_json(out / 'metrics.json', report)
     print(f"Recorded {len(CASES)} recovery cases for {', '.join(sources)} in {out / 'metrics.json'}", flush=True)

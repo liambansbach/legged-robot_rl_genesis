@@ -12,8 +12,8 @@ from types import SimpleNamespace
 import numpy as np
 
 from robot_gym.envs.base.base_config import BaseConfig
-from robot_gym.envs.base.legged_robot_config import LeggedRobotCfg
-from .straight_motion import CRITIC_REFERENCE_FIELDS
+from robot_gym.envs.base.legged_robot_config import LeggedRobotCfg, LeggedRobotCfgPPO
+from .straight_motion import CRITIC_REFERENCE_FIELDS, CRITIC_RECOVERY_FIELDS
 
 
 SIDES = ("FL", "FR", "RL", "RR")
@@ -81,26 +81,41 @@ def check_target_intervals(cfg, reader=None):
     return intervals
 
 
-_REFERENCE_HEIGHT, _REFERENCE_DX, _WHEEL_CENTERS = reference_geometry(with_centers=True)
-
-
 class GO2WCfg(BaseConfig):
+    def __init__(self):
+        super().__init__()
+        height, dx, centers = reference_geometry(with_centers=True)
+        self.init_state.pos = [0.0, 0.0, height + SPAWN_CLEARANCE]
+        self.rewards.base_height_target = height
+        self.rewards.phase_objective["wheel_thigh_dx_reference_m"] = list(dx)
+        self.commands.sampling["wheel_half_track_m"] = (centers[0][1] - centers[1][1]) / 2
+
+    config_version = 6
+    physics_state_version = 2
+    seed = 1
+    training_resume = None
     velocity_estimator = None
 
-    class asset:
-        contact_height = 0.09167
-        default_armature = 0.01
-        file_format = 'urdf'
-        foot_link_names = ['FL_foot', 'FR_foot', 'RL_foot', 'RR_foot']
-        hip_abduction_indices = [0, 4, 8, 12]
-        joint_names = list(joint_reference())
-        links_to_keep = None
-        merge_fixed_links = True
-        name = 'go2w'
-        robot_file = MEASURED_URDF
-        robot_name = 'go2w'
-        sha256 = MEASURED_SHA256
-        source_commit = 'ed8dc93b3065a8e2a3a5919f032ed4690529117c'
+    class env:
+        capture_precision = False
+        capture_transitions = False
+        episode_length_s = 60.0
+        num_actions = 16
+        num_envs = 4096
+        num_observations = 58
+        num_privileged_obs = num_observations + len(CRITIC_REFERENCE_FIELDS) + len(CRITIC_RECOVERY_FIELDS)
+        play_mode = False
+        record_command_families = True
+        send_timeouts = True
+
+    class terrain(LeggedRobotCfg.terrain):
+        horizontal_scale = 0.1
+        mixed = {
+            'options': ['flat_terrain', 'random_uniform_terrain', 'wave_terrain', 'pyramid_sloped_terrain', 'pyramid_stairs_terrain', 'stepping_stones_terrain', 'fractal_terrain'],
+            'probs': [0.05, 0.2, 0.2, 0.2, 0.1, 0.2, 0.05],
+        }
+        mode = 'mild'
+        name = 'go2w_training_terrain'
 
     class commands:
         # Required navigation envelope. Reserve limits belong only to sampling.
@@ -136,7 +151,6 @@ class GO2WCfg(BaseConfig):
             'precision_ranges': [[-0.063, 0.108], [0.0, 0.0], [-0.16, 0.16]],
             'release_probability': 0.20,
             'mixed_wheel_budget_m_s': 1.30,  # Rolling limit is 18 rad/s * 0.09167 m.
-            'wheel_half_track_m': (_WHEEL_CENTERS[0][1] - _WHEEL_CENTERS[1][1]) / 2,
         }
         holds = {
             'eligible_families': ['stand', 'straight', 'arc', 'lateral'],
@@ -145,6 +159,29 @@ class GO2WCfg(BaseConfig):
             'long_hold_s': [8.0, 15.0],
             'extended_hold_s': [20.0, 30.0],
         }
+
+    class init_state:
+        angular_velocity_noise = 0.
+        default_joint_angles = joint_reference()  # FL/FR/RL/RR all use JOINT_REFERENCE above.
+        # Bounded physical reset variation (rad and rad/s), separate from encoder noise.
+        joint_position_noise = 0.025
+        joint_velocity_noise = 0.05
+        linear_velocity_noise = 0.
+        orientation_noise = [0.015, 0.035, math.pi]
+        stand_reset = {
+            'probabilities': [0.5, 0.4, 0.1],  # Nominal, observed stance, unilateral stress.
+            'templates_rad': {
+                'hardware_001': stand_residuals(
+                    (-.02676, -.00664, -.09497), (+.02652, +.00986, -.10867),
+                    (-.11145, -.01144, -.10061), (+.11179, -.00771, -.09674)),
+                'physx_002': stand_residuals(
+                    (-.0550, -.02620, -.0670), (+.0592, -.02580, -.0675),
+                    (-.1622, -.05220, -.1250), (+.1673, -.05215, -.1244)),
+            },
+            'hip_axle_scale': [.9, 1.05],
+            'challenge_hip_rad': [.20, .30],
+        }
+        rot = [1.0, 0.0, 0.0, 0.0]
 
     class control:
         # Fixed reference offsets for P legs; velocity targets for V wheels.
@@ -161,6 +198,21 @@ class GO2WCfg(BaseConfig):
         passive_stiffness = 0.0
         stiffness = {**dict.fromkeys(LEG_JOINTS, 40.0), **dict.fromkeys(WHEEL_JOINTS, 0.0)}
         wheel_velocity_target_limit = 20.0
+
+    class asset:
+        contact_height = 0.09167
+        default_armature = 0.01
+        file_format = 'urdf'
+        foot_link_names = ['FL_foot', 'FR_foot', 'RL_foot', 'RR_foot']
+        hip_abduction_indices = [0, 4, 8, 12]
+        joint_names = list(joint_reference())
+        links_to_keep = None
+        merge_fixed_links = True
+        name = 'go2w'
+        robot_file = MEASURED_URDF
+        robot_name = 'go2w'
+        sha256 = MEASURED_SHA256
+        source_commit = 'ed8dc93b3065a8e2a3a5919f032ed4690529117c'
 
     class domain_rand:
         action_delay_steps_range = [0, 2]
@@ -190,91 +242,9 @@ class GO2WCfg(BaseConfig):
         randomize_kp = True
         scale_base_inertia_with_mass = True
 
-    class env:
-        capture_precision = False
-        capture_transitions = False
-        episode_length_s = 60.0
-        num_actions = 16
-        num_envs = 4096
-        num_observations = 58
-        num_privileged_obs = num_observations + len(CRITIC_REFERENCE_FIELDS)
-        play_mode = False
-        record_command_families = True
-        send_timeouts = True
-
-    class init_state:
-        angular_velocity_noise = 0.
-        default_joint_angles = joint_reference()  # FL/FR/RL/RR all use JOINT_REFERENCE above.
-        # Bounded physical reset variation (rad and rad/s), separate from encoder noise.
-        joint_position_noise = 0.004
-        joint_velocity_noise = 0.025
-        linear_velocity_noise = 0.
-        orientation_noise = [0.015, 0.035, math.pi]
-        stand_reset = {
-            'probabilities': [0.5, 0.4, 0.1],  # Nominal, observed stance, unilateral stress.
-            'templates_rad': {
-                'hardware_001': stand_residuals(
-                    (-.02676, -.00664, -.09497), (+.02652, +.00986, -.10867),
-                    (-.11145, -.01144, -.10061), (+.11179, -.00771, -.09674)),
-                'physx_002': stand_residuals(
-                    (-.0550, -.02620, -.0670), (+.0592, -.02580, -.0675),
-                    (-.1622, -.05220, -.1250), (+.1673, -.05215, -.1244)),
-            },
-            'hip_axle_scale': [.9, 1.05],
-            'challenge_hip_rad': [.20, .30],
-        }
-        pos = [0.0, 0.0, _REFERENCE_HEIGHT + SPAWN_CLEARANCE]
-        rot = [1.0, 0.0, 0.0, 0.0]
-
-    class noise:
-        add_noise = True
-        quiet_trace = 'config/quiet_50hz.npz'
-        noise_level = 1.0
-        class noise_scales:
-            ang_vel = 0.08
-            dof_pos = 0.01
-            dof_vel = 0.2
-            gravity = 0.02
-            height_measurements = 0.1
-            lin_vel = 0.05
-            wheel_vel = 0.5
-
-
-    class normalization:
-        clip_actions = 1.0
-        clip_observations = 100.0
-        class obs_scales:
-            ang_vel = 1.0
-            dof_pos = 1.0
-            dof_vel = 1.0
-            height_measurements = 1.0
-            lin_vel = 1.0
-
-
-    phase_guidance = {
-        'period_s': 0.8,
-        'stance_fraction': 0.65,
-        'apex_m': 0.05,
-        'offsets': {'FL_foot': 0.0, 'FR_foot': 0.5, 'RL_foot': 0.5, 'RR_foot': 0.0},
-        'randomize_reset': False,
-    }
-    phase_observation_mode = 'command_demand'
-    # Training supervision only. Any changed command, including speed-only,
-    # starts a segment; repeated identical values never move the reference.
-    straight_motion = {
-        'min_speed_m_s': 0.01,
-        'yaw_zero_rad_s': 1e-6,  # Numerical zero, not a small-yaw command deadzone.
-        'heading_projection_min': 1e-6,
-        'cross_tolerance_m': 0.005,
-        'cross_scale_m': 0.10,
-        'heading_scale_rad': 0.10,
-        'ramp_s': 0.5,
-        'critic_time_scale_s': 30.0,
-    }
     class rewards:
         # Reward rates; the shared accumulator applies policy dt exactly once.
         # Termination is the sole discrete event penalty.
-        base_height_target = _REFERENCE_HEIGHT
         common_tracking = {
             'precision_kernel': 'absolute_exponential',
             'broad_scales': [0.25, 0.15, 0.35],
@@ -291,7 +261,6 @@ class GO2WCfg(BaseConfig):
             'corridor_stance_m': 0.04,
             'corridor_swing_m': 0.09,
             'corridor_scale_m': 0.05,
-            'wheel_thigh_dx_reference_m': list(_REFERENCE_DX),
         }
         reference_pose = {
             'scales_rad': {'hip': 0.08, 'thigh': 0.12, 'calf': 0.12},
@@ -305,6 +274,7 @@ class GO2WCfg(BaseConfig):
             'rate_enter_rad_s': .85, 'rate_exit_rad_s': .35, 'settle_s': .20,
             'free_joint_fraction': .10, 'wheel_rate_fraction': .05,
             'posture_scrub_fraction': .35, 'relief_period_s': .8,
+            'moving_catch_cost': 2.,  # Pose-cost units at full commanded step demand.
             'hip_load_threshold_nm': 10.,  # Descriptive load-duration threshold.
         }
         class scales:
@@ -336,71 +306,66 @@ class GO2WCfg(BaseConfig):
         soft_dof_vel_limit = 1.0
         soft_torque_limit = 0.9
 
-    seed = 1
-    class sim:
-        batch_dofs_info = True
-        batch_links_info = True
-        constraint_timeconst = 0.01
-        contact_resolution = 'convex'
-        deterministic = False
-        dt = 0.005
-        enable_collision = True
-        enable_joint_limit = True
-        enable_multi_contact = True
-        enable_rolling_friction = False
-        enable_self_collision = True
-        enable_torsional_friction = False
-        friction_cone = 'pyramidal'
-        friction_rolling = 0.0
-        friction_torsional = 0.0
-        gravity = [0.0, 0.0, -9.81]
-        ground_friction = 0.1
-        integrator = 'approximate_implicitfast'
-        iterations = 50
-        ls_iterations = 50
-        performance_mode = True
-        substeps = 1
-        up_axis = 1
+
+    phase_guidance = {
+        'period_s': 0.8,
+        'stance_fraction': 0.65,
+        'apex_m': 0.05,
+        'offsets': {'FL_foot': 0.0, 'FR_foot': 0.5, 'RL_foot': 0.5, 'RR_foot': 0.0},
+        'randomize_reset': False,
+    }
+    phase_observation_mode = 'command_demand'
+    # Training supervision only. Any changed command, including speed-only,
+    # starts a segment; repeated identical values never move the reference.
+    straight_motion = {
+        'min_speed_m_s': 0.01,
+        'yaw_zero_rad_s': 1e-6,  # Numerical zero, not a small-yaw command deadzone.
+        'heading_projection_min': 1e-6,
+        'cross_tolerance_m': 0.005,
+        'cross_scale_m': 0.10,
+        'heading_scale_rad': 0.10,
+        'ramp_s': 0.5,
+        'critic_time_scale_s': 30.0,
+    }
 
     class termination:
         base_height_threshold = 0.33
         pitch_threshold = 0.5235987755982988
         roll_threshold = 0.5235987755982988
 
-    class terrain(LeggedRobotCfg.terrain):
-        patch_size_m = [32., 48.]
-        horizontal_scale = 0.8
-        mixed = {
-            'options': ['flat_terrain', 'random_uniform_terrain', 'wave_terrain', 'pyramid_sloped_terrain', 'pyramid_stairs_terrain', 'stepping_stones_terrain', 'fractal_terrain'],
-            'probs': [0.05, 0.2, 0.2, 0.2, 0.1, 0.2, 0.05],
-        }
-        mode = 'mild'
-        spawn_fractions = [0.8, 0.1, 0.1]  # Flat, smooth uneven, signed ramps.
-        relief_m = 0.01
-        ramp_degrees = 4.
-        name = 'go2w_training_terrain'
+    class normalization:
+        clip_actions = 1.0
+        clip_observations = 100.0
+        class obs_scales:
+            ang_vel = 1.0
+            dof_pos = 1.0
+            dof_vel = 1.0
+            lin_vel = 1.0
 
-    training_resume = None
-    class viewer:
-        fov = 40
-        lookat = [0.0, 0.0, 0.5]
-        max_fps = 60
-        pos = [2.0, 0.0, 2.5]
-        print_debug_velocities = False
-        ref_env = [0]
-        show_world_frame = True
-        velocity_arrow_radius = 0.03
-        velocity_arrow_scale = 0.6
-        visualize_foot_contacts = False
-        visualize_velocity_arrows = False
+    class noise:
+        add_noise = True
+        quiet_trace = 'config/quiet_50hz.npz'
+        # Body-velocity sensitivity prior (m/s). Combined RMS follows the released 002
+        # stress screen; retain more error over an episode than redraw at each boundary.
+        velocity_input_error = {'episode_bias': [.032, .023, .032], 'tick_noise': [.015, .008, .008]}
+        noise_level = 1.0
+        class noise_scales:
+            # Moving-encoder residual envelope. Quiet gyro and attitude use the measured trace.
+            dof_pos = 0.01
+            dof_vel = 0.2
+            wheel_vel = 0.5
 
-    config_version = 5  # Varied handovers and time-limited recovery relief; same actor inputs.
+    viewer = LeggedRobotCfg.viewer
+
+    class sim(LeggedRobotCfg.sim):
+        integrator = 'approximate_implicitfast'
+        enable_self_collision = True
+        batch_links_info = True
+        batch_dofs_info = True
 
 
-class GO2WCfgPPO(BaseConfig):
-    class actor:
-        activation = 'elu'
-        class_name = 'MLPModel'
+class GO2WCfgPPO(LeggedRobotCfgPPO):
+    class actor(LeggedRobotCfgPPO.actor):
         distribution_cfg = {
             'class_name': 'GaussianDistribution',
             'init_std': 0.4,
@@ -408,22 +373,12 @@ class GO2WCfgPPO(BaseConfig):
             'std_range': [0.1, 0.7],
             'learn_std': True,
         }
-        hidden_dims = [512, 256, 128]
-        obs_normalization = True
 
-    class algorithm:
-        class_name = 'PPO'
-        clip_param = 0.2
-        desired_kl = 0.01
+    class algorithm(LeggedRobotCfgPPO.algorithm):
+        num_mini_batches = 8
         entropy_coef = 0.003
         gamma = 0.995
-        lam = 0.95
-        learning_rate = 0.0003
-        max_grad_norm = 1.0
-        normalize_advantage_per_mini_batch = False
-        num_learning_epochs = 5
-        num_mini_batches = 8
-        rnd_cfg = None
+        learning_rate = 1e-4
         schedule = 'fixed'
         symmetry_cfg = {
             'data_augmentation_func': 'robot_gym.envs.go2w.go2w_symmetry:sagittal_augmentation',
@@ -431,59 +386,23 @@ class GO2WCfgPPO(BaseConfig):
             'use_mirror_loss': False,
             'mirror_loss_coeff': 0.0,
         }
-        use_clipped_value_loss = True
-        use_mixed_precision = False
-        value_loss_coef = 1.0
 
-    class critic:
-        activation = 'elu'
-        class_name = 'MLPModel'
-        hidden_dims = [512, 256, 128]
-        obs_normalization = True
-
-    class runner:
-        checkpoint = None
-        checkpoint_load_cfg = None
-        experiment_name = 'go2w'
-        load_run = None
-        log_wandb = True
-        logger = 'tensorboard'
-        max_iterations = 2000
+    class runner(LeggedRobotCfgPPO.runner):
         num_steps_per_env = 64
         obs_groups = {'actor': ['policy'], 'critic': ['critic']}
-        resume = False
-        resume_path = None
-        run_name = ''
-        save_interval = 250
+        save_interval = 25
+        max_iterations = 2000
+        experiment_name = 'go2w'
+        logger = 'tensorboard'
         wandb_project = 'go2w-locomotion'
-
-    runner_class_name = 'OnPolicyRunner'
-    seed = 1
+        load_run = None
+        checkpoint = None
 
 
 def add_arguments(parser):
-    parameters = [
-        {"name": "--init_stage_from", "metavar": "CHECKPOINT.pt", "help": "Start the current Go2-W objective with a saved actor and its normalizer, fresh critic and Adam, and truth velocity PPO"},
-        {"name": "--resume_current_rewards", "action": "store_true", "help": "Explicit Go2-W continuation with current tracking precision and clearance/angular scales; validate all unrelated settings and retain full learning state"},
-        {"name": "--resume_current_reward_scales", "action": "store_true", "help": "Go2-W training resume only: replace saved reward scales with current GO2WCfg scales; retain all other saved settings and learning state"},
-        {"name": "--skip_zero_action_probe", "action": "store_true", "help": "Bank evaluation: retain all policy cases, omit the equilibrium zero-action probe"},
-        {"name": "--diagnostic_trace", "action": "store_true", "help": "Read substep control forces, summed ground loads and cylinder geometry"},
-        {"name": "--diagnostic_trace_cases", "nargs": "+", "help": "sensor_sustained recording only: restrict substep capture to these selected cases; default is forward_fast and lateral_strong_positive"},
-        {"name": "--reference_config", "help": "Explicit audited saved config, if not next to the checkpoint"},
-        {"name": "--eval_mode", "choices": ["nominal", "bank", "equilibrium", "sustained", "closed_loop", "precision_screen", "precision_dr", "transfer_screen", "sensor_sustained", "source_yaw", "recovery_screen"], "default": "nominal"},
-        {"name": "--source_yaw_friction", "type": float, "choices": [1.0, 0.7], "default": 1.0, "help": "source_yaw only: nominal eight cases, or two +/- .8 wheel-only contact sensitivities; never a default calibration"},
-        {"name": "--eval_phase_offset", "type": float, "default": 0., "help": "sensor_sustained only: initial phase offset in cycles [0,1); phase still advances normally"},
-        {"name": "--eval_rolling_phase_zero", "action": "store_true", "help": "Isolated sensor_sustained diagnostic: zero raw phase only at zero step demand; stand/forward plus roll-lateral-roll transition; latent clock and rewards unchanged"},
-        {"name": "--eval_phase_transition", "action": "store_true", "help": "sensor_sustained only: one bounded roll/partial-step/roll/stop case, using the saved phase encoding"},
-        {"name": "--eval_noise_pushes", "action": "store_true", "help": "precision_dr only: add the saved observation noise and push settings to the existing eight-condition check"},
-        {"name": "--transfer_armature", "choices": ["nominal", "low", "high"], "default": None, "help": "Transfer inference-only explicit motor armature: .01/.005/.02 kg m^2"},
-        {"name": "--transfer_delay", "type": int, "choices": [0, 1, 2], "default": None, "help": "Transfer inference-only held action delay in policy steps"},
-        {"name": "--transfer_cases", "nargs": "+", "choices": ["stand", "forward", "reverse", "yaw_positive", "yaw_negative", "lateral_positive", "lateral_negative", "mixed", "forward_fast", "lateral_strong_positive", "lateral_strong_negative", "yaw_strong_positive", "yaw_strong_negative"], "help": "transfer_screen or sensor_sustained subset; unset runs its complete panel"},
-        {"name": "--bank_seed", "type": int, "default": 240925, "help": "Local NumPy generator for a fixed 32-condition bank"},
-    ]
-    for parameter in parameters:
-        parameter = parameter.copy()
-        parser.add_argument(parameter.pop("name"), **parameter)
+    parser.add_argument("--init_stage_from", metavar="CHECKPOINT.pt",
+                        help="Start truth PPO with the saved actor and normalizer, a fresh critic and Adam")
+    parser.add_argument("--eval_mode", choices=("nominal", "recovery_screen"), default="nominal")
 
 
 def restore_saved_config(saved):
@@ -497,6 +416,8 @@ def restore_saved_config(saved):
     env = data["env_cfg"]
     env.setdefault("velocity_estimator", None)
     validate_schema(env)
+    if data["train_cfg"]["runner"].get("obs_groups") != {"actor": ["policy"], "critic": ["critic"]}:
+        raise ValueError("Go2-W requires separate actor and critic observation groups")
     if env['config_version'] == 2:
         # Resolve the implicit historical formula, without changing its coefficients.
         env['rewards']['common_tracking'].setdefault('precision_kernel', 'gaussian')
@@ -515,6 +436,10 @@ def restore_saved_config(saved):
     }, 5: {
         "env_cfg.rewards.recovery.posture_scrub_fraction", "env_cfg.rewards.recovery.relief_period_s",
         "env_cfg.terrain.patch_size_m",
+    }, 6: {
+        "env_cfg.physics_state_version", "env_cfg.noise.velocity_input_error",
+        "env_cfg.rewards.recovery.moving_catch_cost", "env_cfg.terrain.wavelength_range_m",
+        "env_cfg.terrain.relief_rms_m", "env_cfg.terrain.spawn_jitter_fraction",
     }}
     excluded = {field: version for version, fields in introduced.items() if env["config_version"] < version
                 for field in fields}
@@ -545,77 +470,59 @@ def restore_saved_config(saved):
             if hasattr(shape, "__dict__"):
                 value = restore(shape, value, path + "." + key)
             setattr(result, key, copy.deepcopy(value))
+        if env["config_version"] < 6 and path == "env_cfg.noise.noise_scales":
+            # These slots fed the historical additive noise vector used by pre-trace checkpoints.
+            for key in ("lin_vel", "ang_vel", "gravity"):
+                if key not in values:
+                    raise ValueError(f"Incomplete saved Go2-W config: missing {path}.{key}")
+                setattr(result, key, values[key])
         return result
 
     return (restore(GO2WCfg(), env, "env_cfg"),
             restore(GO2WCfgPPO(), data["train_cfg"], "train_cfg"))
 
 
+def critic_width(version):
+    if version not in (2, 3, 4, 5, 6):
+        raise ValueError("Go2-W training schema changed: use the checkpoint's historical source checkout; old rewards/critic inputs will not be replaced by current defaults")
+    additional = len(CRITIC_RECOVERY_FIELDS) if version >= 6 else 0
+    return 58 + len(CRITIC_REFERENCE_FIELDS) + additional
+
+
 def validate_schema(saved):
     version = saved.get('config_version')
-    if version not in (2, 3, 4, 5):
-        raise ValueError("Go2-W training schema changed: use the checkpoint's historical source checkout; old rewards/critic inputs will not be replaced by current defaults")
+    dims = saved.get("env", {})
+    width = critic_width(version)
+    if (dims.get("num_observations"), dims.get("num_actions"), dims.get("num_privileged_obs")) != (58, 16, width):
+        raise ValueError(f"Go2-W schema {version} requires 58 actor inputs, 16 actions and num_privileged_obs={width}")
+    if version >= 6 and (saved.get("physics_state_version") != 2 or not saved["noise"].get("quiet_trace")):
+        raise ValueError("Go2-W schema 6 requires physics_state_version=2 and a quiet trace for proprioception")
     kernel = saved.get('rewards', {}).get('common_tracking', {}).get('precision_kernel')
     if (version == 2 and kernel not in (None, 'gaussian')
             or version >= 3 and kernel != 'absolute_exponential'):
         raise ValueError("Go2-W saved schema and tracking precision kernel disagree")
 
 
-def reward_continuation_diff(saved, current):
-    """Permit this reward refinement only; reject unrelated central-config drift.
-
-    These are field permissions, never alternate numerical parameter sources.
-    Run selection, logging and the additional-update budget are operational.
-    """
-    from robot_gym.utils.diagnostics import config_differences
-
-    before, after = copy.deepcopy(saved), copy.deepcopy(current)
-    for config in (before, after):
-        config.pop('task', None)
-        config['env_cfg'].pop('training_resume', None)
-        for key in ('checkpoint', 'checkpoint_load_cfg', 'load_run', 'resume', 'resume_path',
-                    'experiment_name', 'run_name', 'max_iterations', 'logger', 'log_wandb', 'wandb_project'):
-            config['train_cfg']['runner'].pop(key, None)
-    diff = config_differences(before, after)
-    allowed = {
-        'env_cfg.config_version',
-        'env_cfg.rewards.common_tracking.precision_kernel',
-        'env_cfg.rewards.scales.phase_clearance',
-        'env_cfg.rewards.scales.ang_vel_xy',
-    }
-    unexpected = {k: v for k, v in diff.items() if k not in allowed}
-    if unexpected:
-        raise ValueError(f"Unintended changed-objective configuration diff: {unexpected}")
-    return diff
-
-
 def configure(env_cfg, train_cfg, args):
-    """Restore saved settings before optionally applying current reward definitions."""
-    current_rewards = getattr(args, "resume_current_reward_scales", False)
-    current_definitions = getattr(args, "resume_current_rewards", False)
-    if getattr(args, "init_stage_from", None):
-        if (args.resume or getattr(args, "estimator_init", False) or getattr(args, "_replay_restored", False)
-                or any(getattr(args, k, None) is not None
-                       for k in ("load_run", "checkpoint", "reference_config", "estimator_stage", "velocity_source"))):
+    """Select either the new truth stage or a full native training resume."""
+    if args.init_stage_from:
+        if (args.resume or args.estimator_init or any(getattr(args, k) is not None
+                for k in ("load_run", "checkpoint", "estimator_stage", "velocity_source"))):
             raise ValueError("--init_stage_from starts a separate truth-input training run from one explicit checkpoint")
-        if not hasattr(args, "_stage_parent"):
-            args._stage_parent = stage_parent(args.init_stage_from)
-            args.resolved_checkpoint = args._stage_parent['checkpoint']
-            args.resolved_config_path = args._stage_parent['source_config']
+        parent = stage_parent(args.init_stage_from)
+        args.resolved_checkpoint = parent["checkpoint"]
+        args.resolved_config_path = parent["source_config"]
         if env_cfg is not None:
-            env_cfg.training_resume = copy.deepcopy(args._stage_parent)
+            env_cfg.training_resume = parent
         if train_cfg is not None:
             train_cfg.runner.checkpoint_load_cfg = dict(actor=True, critic=False, optimizer=False, iteration=False)
-            from robot_gym.utils.velocity_estimator import default_config
-            train_cfg.algorithm.learning_rate = default_config()['finetune_learning_rate']
-    if current_rewards and current_definitions:
-        raise ValueError("Choose only one current-reward resume option")
-    if (current_rewards or current_definitions) and (not args.resume or getattr(args, "_replay_restored", False)):
-        raise ValueError("Current rewards option requires training --resume")
-    if current_definitions and (args.load_run in (None, '-1') or args.checkpoint is None or args.checkpoint < 0):
-        raise ValueError("--resume_current_rewards requires explicit --load_run and --checkpoint")
-    if args.resume and not getattr(args, "_replay_restored", False) and args.load_run is None:
-        raise ValueError("Go2-W --resume requires an explicit --load_run saved directory")
+    elif args.resume:
+        if args.load_run is None:
+            raise ValueError("Go2-W --resume requires an explicit --load_run saved directory")
+        if env_cfg is not None:
+            env_cfg.training_resume = {"checkpoint": args.resolved_checkpoint, "state": "full native learning state"}
+        if train_cfg is not None:
+            train_cfg.runner.checkpoint_load_cfg = dict.fromkeys(("actor", "critic", "optimizer", "iteration"), True)
 
 
 def stage_parent(filename):
@@ -652,72 +559,6 @@ def stage_parent(filename):
                 state="parent actor, observation normalizer and action std; fresh critic, critic normalizer and Adam; local iteration zero")
 
 
-def prepare_resume(restored_env, restored_train, checkpoint, args):
-    """Apply the explicitly selected reward continuation to the saved run."""
-    from robot_gym.utils.helpers import class_to_dict
-
-    current_rewards = getattr(args, "resume_current_reward_scales", False)
-    current_definitions = getattr(args, "resume_current_rewards", False)
-    if current_rewards:
-        args._go2w_current_reward_scales = copy.deepcopy(class_to_dict(GO2WCfg().rewards.scales))
-    if current_definitions:
-        current_env, current_train = GO2WCfg(), GO2WCfgPPO()
-        args._go2w_current_rewards = copy.deepcopy(class_to_dict(current_env.rewards))
-        args._go2w_current_version = current_env.config_version
-    restored_env.training_resume = {"checkpoint": str(checkpoint), "state": "full native learning state"}
-    if current_definitions:
-        import json
-        from pathlib import Path
-        from robot_gym.utils.diagnostics import sha256
-
-        config_path = Path(args.reference_config or checkpoint.with_name("config.yaml")).resolve()
-        # Normalize only the implicit schema2 formula; every saved number stays authoritative.
-        source = dict(env_cfg=class_to_dict(restored_env), train_cfg=class_to_dict(restored_train))
-        intended = dict(env_cfg=class_to_dict(current_env), train_cfg=class_to_dict(current_train))
-        diff = reward_continuation_diff(source, intended)
-        saved_scales = source['env_cfg']['rewards']['scales']
-        new_scales = args._go2w_current_rewards['scales']
-        if {k for k, v in saved_scales.items() if v} != {k for k, v in new_scales.items() if v}:
-            raise ValueError("Current rewards must retain the saved active reward names")
-        if not all(math.isfinite(v) for v in new_scales.values()):
-            raise ValueError("Current reward scales must be finite")
-        print("Current reward definition diff (unscaled): " + json.dumps(diff, sort_keys=True), flush=True)
-        restored_env.rewards = copy.deepcopy(current_env.rewards)
-        restored_env.config_version = current_env.config_version
-        restored_env.training_resume.update(
-            checkpoint_sha256=sha256(checkpoint), source_config=str(config_path),
-            source_config_sha256=sha256(config_path),
-            reward_override={'source': 'GO2WCfg.rewards', 'diff': diff,
-                             'source_config_version': source['env_cfg']['config_version'],
-                             'current_config_version': current_env.config_version},
-        )
-        # A second guard after CLI resolution prevents a hidden batch/seed/PPO change.
-        args._go2w_reward_contract = intended
-    if current_rewards:
-        import hashlib
-        import json
-        from pathlib import Path
-        saved_scales = class_to_dict(restored_env.rewards.scales)
-        current_scales = args._go2w_current_reward_scales
-        if {k for k, v in saved_scales.items() if v} != {k for k, v in current_scales.items() if v}:
-            raise ValueError("Current reward scales must retain the saved active reward names")
-        if not all(math.isfinite(v) for v in current_scales.values()):
-            raise ValueError("Current reward scales must be finite")
-        diff = {k: {"old": saved_scales.get(k, 0.), "new": v}
-                for k, v in current_scales.items() if saved_scales.get(k, 0.) != v}
-        print("Current reward scale diff (unscaled): " + json.dumps(diff, sort_keys=True), flush=True)
-        config_path = Path(args.reference_config or checkpoint.with_name("config.yaml")).resolve()
-        restored_env.training_resume.update(
-            checkpoint_sha256=hashlib.sha256(checkpoint.read_bytes()).hexdigest(),
-            source_config=str(config_path),
-            source_config_sha256=hashlib.sha256(config_path.read_bytes()).hexdigest(),
-            reward_scale_override={"source": "GO2WCfg.rewards.scales", "diff": diff},
-        )
-        # Before environment registration: its normal reward preparation applies dt once.
-        restored_env.rewards.scales = SimpleNamespace(**copy.deepcopy(current_scales))
-    restored_train.runner.checkpoint_load_cfg = dict.fromkeys(("actor", "critic", "optimizer", "iteration"), True)
-
-
 def validate_training(args, env_cfg, train_cfg):
     """Fail before simulator construction for accidental checkpoint initialization."""
     from robot_gym.utils.helpers import class_to_dict
@@ -727,17 +568,13 @@ def validate_training(args, env_cfg, train_cfg):
         if (not getattr(args, "resolved_checkpoint", None) or not train_cfg.runner.resume
                 or train_cfg.runner.checkpoint_load_cfg != expected):
             raise ValueError("Go2-W resume must restore models, normalizers, std, Adam and iteration")
-        if getattr(args, 'resume_current_rewards', False):
-            actual = dict(env_cfg=class_to_dict(env_cfg), train_cfg=class_to_dict(train_cfg))
-            if reward_continuation_diff(args._go2w_reward_contract, actual):
-                raise ValueError("Effective current rewards differ from the central configuration")
     else:
         if getattr(args, "init_stage_from", None):
             if (env_cfg.velocity_estimator is not None or train_cfg.runner.resume or
                     train_cfg.runner.checkpoint_load_cfg != dict(actor=True, critic=False, optimizer=False, iteration=False)):
                 raise ValueError("Go2-W stage initialization requires native truth PPO and an actor-only load")
         elif (train_cfg.runner.resume or getattr(args, "resolved_checkpoint", None)
-                or any(getattr(args, k, None) is not None for k in ("load_run", "checkpoint", "reference_config"))
+                or any(getattr(args, k, None) is not None for k in ("load_run", "checkpoint"))
                 or any(getattr(train_cfg.runner, k) is not None for k in
                        ("load_run", "checkpoint", "resume_path", "checkpoint_load_cfg"))):
             raise ValueError("Fresh Go2-W training must not load a checkpoint or learning state")
@@ -750,9 +587,9 @@ def validate_training(args, env_cfg, train_cfg):
     if (env_cfg.phase_observation_mode != "command_demand"
             or env_cfg.env.num_observations != 58 or env_cfg.env.num_actions != 16):
         raise ValueError("Go2-W requires the demand-conditioned 58/16 interface")
-    if (env_cfg.env.num_privileged_obs != env_cfg.env.num_observations + len(CRITIC_REFERENCE_FIELDS)
+    if (env_cfg.env.num_privileged_obs != critic_width(env_cfg.config_version)
             or train_cfg.runner.obs_groups != {'actor': ['policy'], 'critic': ['critic']}):
-        raise ValueError("Go2-W requires an isolated 58-input actor and 65-input relative-state critic")
+        raise ValueError(f"Go2-W requires an isolated 58-input actor and {critic_width(env_cfg.config_version)}-input critic")
     c = env_cfg.straight_motion
     if (not all(math.isfinite(v) for v in c.values())
             or any(c[k] <= 0 for k in ('min_speed_m_s', 'heading_projection_min', 'cross_scale_m',
@@ -763,7 +600,3 @@ def validate_training(args, env_cfg, train_cfg):
     families = {'stand', 'straight', 'arc', 'yaw', 'precision', 'lateral', 'mixed'}
     if not set(env_cfg.commands.holds['eligible_families']) <= families:
         raise ValueError("Unknown long-hold command family")
-    if any(getattr(args, flag, False) for flag in ("eval_rolling_phase_zero", "eval_phase_transition", "eval_noise_pushes")):
-        raise ValueError("Evaluation diagnostics are inference only")
-    if any(getattr(args, flag, None) is not None for flag in ("transfer_armature", "transfer_delay")):
-        raise ValueError("Evaluation physics overrides are inference only")

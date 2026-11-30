@@ -1,10 +1,8 @@
 """CPU contracts for diagnostics: physical geometry, provenance and no new RNG draws."""
 
-import copy
 import json
 from pathlib import Path
 import tempfile
-import sys
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -13,14 +11,11 @@ import genesis as gs
 import numpy as np
 from scipy.spatial.transform import Rotation
 import torch
-import yaml
 from genesis.utils.geom import xyz_to_quat, quat_to_xyz
 
 from robot_gym import ROBOT_GYM_ROOT_DIR
-from robot_gym.envs.go2w.go2w_config import GO2WCfg, GO2WCfgPPO
-from robot_gym.utils import task_registry
-from robot_gym.utils.helpers import class_to_dict, get_args, update_cfg_from_args
-from robot_gym.envs.go2w.evaluation.diagnostics import PhysicsDiagnostics, check_reference_contract
+from robot_gym.envs.go2w.go2w_config import GO2WCfg
+from robot_gym.envs.go2w.evaluation.diagnostics import PhysicsDiagnostics
 from robot_gym.utils.diagnostics import (
     summed_normal_force,
     cylinder_clearance,
@@ -35,7 +30,6 @@ from robot_gym.envs.go2w.evaluation.training_diagnostics import (
     TrainingDiagnostics,
     verify_resume_state,
 )
-from robot_gym.envs.go2w.evaluation.diagnostic_bank import condition_bank
 from rsl_rl.modules.distribution import GaussianDistribution
 
 
@@ -77,10 +71,18 @@ class DiagnosticsTests(unittest.TestCase):
         torch.testing.assert_close(gradients[2:], expected)
         old = SimpleNamespace(horizontal_scale=.8, ramp_degrees=4., relief_m=.01)
         old_field, old_origin, old_centers = mild_heightfield(old)
-        np.testing.assert_array_equal(old_field, heights)
+        old.patch_size_m = [32., 48.]
+        np.testing.assert_array_equal(old_field, mild_heightfield(old)[0])
         self.assertEqual(old_origin, (-24., -24., 0.))
         self.assertEqual(tuple(old_centers.values()), ((0, 0), (32, 0), (56, 0), (72, 0), (112, -8), (112, 8)))
-        cfg.patch_size_m = [16., 24.]
+        x = origin[0] + np.arange(heights.shape[0]) * cfg.horizontal_scale
+        inside = heights[abs(x - centers['uneven'][0]) < cfg.patch_size_m[0] * .4]
+        self.assertAlmostEqual(float(inside.std()), cfg.relief_rms_m, delta=.0006)
+        self.assertTrue(.025 <= abs(inside).max() <= .0271)
+        # Compare actual grid points separated by the 0.39 m wheel footprint.
+        footprint = np.abs(inside[4:, 4:] - inside[:-4, :-4])
+        self.assertGreater(np.quantile(footprint, .9), .015)
+        cfg.patch_size_m = [v / 2 for v in cfg.patch_size_m]
         smaller, origin, centers = mild_heightfield(cfg)
         scaled_xy = torch.tensor(tuple(centers.values()), dtype=torch.float32)
         torch.testing.assert_close(scaled_xy, xy / 2)
@@ -92,11 +94,14 @@ class DiagnosticsTests(unittest.TestCase):
         env = LeggedRobot.__new__(LeggedRobot)
         env.cfg, env.device = GO2WCfg(), "cpu"
         env.sim = Mock()
+        visual = Mock()
         env.sim.add_entity.side_effect = lambda morph, **kw: SimpleNamespace(
-            terrain_hf=morph.height_field, terrain_scale=[morph.horizontal_scale, morph.vertical_scale])
+            terrain_hf=morph.height_field, terrain_scale=[morph.horizontal_scale, morph.vertical_scale], vgeoms=[visual])
         env.num_envs = 12001
         with patch.object(gs.morphs, "Terrain", SimpleNamespace), patch.object(gs.materials, "Rigid", SimpleNamespace):
             env._create_ground_plane()
+        visual.vmesh.set_color.assert_called_once_with((*env.cfg.terrain.color, 1.))
+        self.assertEqual(env.sim.add_entity.call_args.kwargs['material'].sdf_max_res, 32)
         env.robot = Mock(n_dofs=6)
         env.num_dof, env.joint_dof_idx = 0, []
         env.terrain_kind[0] = 5
@@ -106,10 +111,12 @@ class DiagnosticsTests(unittest.TestCase):
             env._reset_root_states(ids)
         self.assertEqual(env.terrain_kind[0], 5)
         sampled = env.terrain_kind[ids].clamp(max=2).bincount() / len(ids)
-        torch.testing.assert_close(sampled, torch.tensor([.8, .1, .1]), atol=.012, rtol=0.)
+        torch.testing.assert_close(sampled, torch.tensor([.7, .2, .1]), atol=.012, rtol=0.)
         pos = env.robot.set_pos.call_args.args[0]
         starts = env.terrain_starts
-        torch.testing.assert_close(pos[:, :2], starts[env.terrain_kind[ids]])
+        offsets = pos[:, :2] - starts[env.terrain_kind[ids]]
+        self.assertTrue((offsets.abs() <= env.terrain_spawn_widths[env.terrain_kind[ids]]).all())
+        self.assertGreater(offsets[:, 0].std(), .5)
         z, _ = env.terrain_surface(pos[:, :2])
         torch.testing.assert_close(pos[:, 2], z + env.cfg.init_state.pos[2])
         torch.testing.assert_close(env.robot.set_pos.call_args.kwargs['envs_idx'], ids)
@@ -118,7 +125,23 @@ class DiagnosticsTests(unittest.TestCase):
             env._create_ground_plane()
         for _ in range(2):
             env._reset_root_states(ids[:2])
-            torch.testing.assert_close(env.robot.set_pos.call_args.args[0][:, :2], starts[-1].expand(2, -1))
+            forced_xy = env.robot.set_pos.call_args.args[0][:, :2]
+            self.assertTrue(((forced_xy - starts[-1]).abs() <= env.terrain_spawn_widths[-1]).all())
+            self.assertTrue((env.terrain_kind[ids[:2]] == 5).all())
+
+    def test_procedural_starts_cover_generated_tiles(self):
+        from robot_gym.utils.terrain import build_terrain_spec
+        cfg = GO2WCfg().terrain
+        cfg.mode, cfg.n_subterrains = "sloped_terrain", [3, 5]
+        cfg.border_flat = False
+        with patch.object(gs.morphs, "Terrain", SimpleNamespace):
+            spec = build_terrain_spec(cfg)
+        centers = np.array(list(spec.spawn_centers.values()))
+        np.testing.assert_array_equal(centers[7], [0., 0.])
+        self.assertEqual(len(np.unique(centers, axis=0)), 15)
+        self.assertEqual(spec.subterrain_types[1][2], "flat_terrain")
+        self.assertEqual(spec.subterrain_types[0][0], "sloped_terrain")
+        self.assertAlmostEqual(sum(spec.spawn_probabilities), 1.)
 
     def test_scrub_uses_loaded_material_point_in_world_frame(self):
         from robot_gym.utils.diagnostics import contact_lateral_speed
@@ -183,7 +206,7 @@ class DiagnosticsTests(unittest.TestCase):
         torch.testing.assert_close(
             summed_normal_force(c, torch.tensor([4])), torch.tensor([[12.0]])
         )
-        # The current task uses the same single ground query, retaining legacy flags.
+        # One queried manifold supplies wheel, base and undesired-link flags.
         from robot_gym.envs.go2w.go2w_env import Go2WEnv
 
         e = Go2WEnv.__new__(Go2WEnv)
@@ -198,12 +221,25 @@ class DiagnosticsTests(unittest.TestCase):
         for values in ([12.0], [6.0, 6.0], [8.0]):
             e.robot.get_contacts.reset_mock()
             e.robot.get_contacts.return_value = contacts(values)
-            legacy = e._compute_foot_contacts()
+            feet = e._compute_foot_contacts()
             self.assertEqual(e.robot.get_contacts.call_count, 1)
             self.assertIs(e.robot.get_contacts.call_args.kwargs["with_entity"], e.ground_floor_entity)
             self.assertEqual(bool(e.loaded_wheels[0, 0]), sum(values) > 8)
-            self.assertEqual(bool(legacy[0, 0]), max(values) > 8)
+            self.assertEqual(bool(feet[0, 0]), sum(values) > 8)
             self.assertEqual(e.wheel_normal_force[0, 0], sum(values))
+        c = contacts([5., 5., 7., 7., 99.])
+        c["link_b"][0, :2], c["link_a"][0, :2] = 1, 0  # Reversed solver sides.
+        c["link_a"][0, 2:4] = 2
+        c["valid_mask"][0, 4] = False
+        e.robot.get_contacts.return_value = c
+        self.assertFalse(e._compute_foot_contacts().any())
+        self.assertTrue(e.base_contact[0])
+        self.assertEqual(e.nonfoot_ground_link_count.item(), 2)
+        e.cfg.physics_state_version = 1
+        e.robot.get_contacts.return_value = contacts([6., 6.])
+        self.assertFalse(e._compute_foot_contacts()[0, 0])
+        self.assertTrue(e.loaded_wheels[0, 0])
+        e.cfg.physics_state_version = 2
         # A plain robot configuration also uses the solver normal if provided.
         e.cfg.init_state = SimpleNamespace()
         c = contacts([0.])
@@ -279,34 +315,17 @@ class DiagnosticsTests(unittest.TestCase):
         )
         self.assertGreater(abs(float(heading_wxyz(q)[0]) - 0.7), 0.01)
 
-    def test_reference_contract_fails_on_physics_and_observation_changes(self):
-        env, train = class_to_dict(GO2WCfg()), class_to_dict(GO2WCfgPPO())
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "config.yaml"
-            # JSON roundtrip also removes tuple YAML tags, like registry's saved config.
-            path.write_text(
-                yaml.safe_dump(
-                    json.loads(json.dumps(dict(env_cfg=env, train_cfg=train)))
-                )
-            )
-            check_reference_contract(path, env, train)
-            for section, key, value in (
-                ("control", "wheel_velocity_target_limit", 19.0),
-                ("sim", "dt", 0.01),
-                ("normalization", "clip_actions", 2.0),
-                ("env", "num_observations", 57),
-            ):
-                changed = copy.deepcopy(env)
-                changed[section][key] = value
-                with self.assertRaisesRegex(ValueError, "contract mismatch"):
-                    check_reference_contract(path, changed, train)
-            env["rewards"]["tracking_sigma_x"] = 0.09
-            self.assertIn(
-                "env_cfg.rewards.tracking_sigma_x",
-                check_reference_contract(path, env, train)["differences"],
-            )
-            with self.assertRaisesRegex(ValueError, "Reference config missing"):
-                check_reference_contract(Path(tmp) / "missing.yaml", env, train)
+    def test_body_tilt_threshold_is_independent_of_heading(self):
+        from robot_gym.envs.base.legged_robot import LeggedRobot
+        env = LeggedRobot.__new__(LeggedRobot)
+        env.cfg = GO2WCfg()
+        env.base_clearance = torch.ones(3)
+        for angle, fallen in [(25., False), (35., True)]:
+            euler = torch.deg2rad(torch.tensor([[0., angle, yaw] for yaw in (0., 45., 90.)]))
+            with patch.object(gs, "EPS", 1e-12, create=True):
+                env.rpy = quat_to_xyz(xyz_to_quat(euler, rpy=True), rpy=True)
+            torch.testing.assert_close(env.rpy[:, :2], euler[:, :2])
+            self.assertEqual(env._compute_fallen_mask().tolist(), [fallen] * 3)
 
     def test_manifest_is_explicit_and_json_serializable(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -329,7 +348,7 @@ class DiagnosticsTests(unittest.TestCase):
             self.assertEqual(len(m["checkpoint"]["sha256"]), 64)
             self.assertEqual(len(m["source"]["dirty_diff_sha256"]), 64)
             write_json(Path(tmp) / "manifest.json", m)
-            self.assertIn("NOT ROS", m["conventions"]["base_rpy_legacy"])
+            self.assertIn("extrinsic xyz", m["conventions"]["base_rpy"])
 
     def test_trace_fields_and_substep_max_do_not_draw_randomness(self):
         cfg = GO2WCfg()
@@ -379,18 +398,6 @@ class DiagnosticsTests(unittest.TestCase):
             self.assertIn(key, trace)
         torch.testing.assert_close(torch.get_rng_state(), rng)
         self.assertNotIn("zero_command_brake_alpha", trace)
-
-    def test_bank_is_explicit_reproducible_and_does_not_change_global_rng(self):
-        np.random.seed(123)
-        before = np.random.get_state()
-        bank = condition_bank()
-        after = np.random.get_state()
-        np.testing.assert_array_equal(before[1], after[1])
-        self.assertEqual(bank, condition_bank())
-        self.assertEqual(len(bank), 32)
-        self.assertEqual(len({c["id"] for c in bank}), 32)
-        self.assertEqual({c["delay"] for c in bank}, {0, 1})
-        self.assertGreater(len({c["friction"] for c in bank}), 20)
 
     def test_std_reports_raw_outside_forward_clamp(self):
         distribution = GaussianDistribution(16, std_type="log", std_range=(0.05, 0.8))

@@ -100,14 +100,15 @@ def mirror_observations(env, obs):
         mirrored["policy"] = torch.cat((mirrored["policy"], -policy[:, 56:58]), dim=-1)
     if "critic" in obs:
         critic = obs['critic']
-        if critic.ndim != 2 or critic.shape[-1] != env.num_obs + len(CRITIC_REFERENCE_FIELDS):
-            raise ValueError("Go2-W critic must contain policy inputs and seven relative features")
+        expected = getattr(env, 'num_privileged_obs', env.num_obs + len(CRITIC_REFERENCE_FIELDS))
+        if critic.ndim != 2 or critic.shape[-1] != expected:
+            raise ValueError("Go2-W critic width differs from the saved training contract")
         body = critic[:, :env.num_obs]
         body = torch.cat((body.index_select(-1, perm) * sign, -body[:, 56:58]), dim=-1)
         # Reflection reverses the oriented line normal and heading error for
         # forward, reverse, lateral and diagonal commands alike.
         relative = critic[:, env.num_obs:].clone()
-        relative[:, :2] *= -1  # Signed cross-track and heading sine only.
+        relative[:, :2] *= -1  # Signed cross-track and heading sine; all recovery state is invariant.
         mirrored['critic'] = torch.cat((body, relative), dim=-1)
     return mirrored
 

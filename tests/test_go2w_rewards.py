@@ -23,9 +23,9 @@ class ReferenceTracking(unittest.TestCase):
             args = get_args()
         cfg, train = task_registry.get_cfgs('go2w')
         with patch('torch.load', side_effect=AssertionError('Fresh initialization must not read a model')):
-            update_cfg_from_args(cfg, train, args)
+            cfg, train = update_cfg_from_args(cfg, train, args)
             before = copy.deepcopy((class_to_dict(cfg),class_to_dict(train)))
-            update_cfg_from_args(cfg, train, args)
+            cfg, train = update_cfg_from_args(cfg, train, args)
             self.assertEqual(before,(class_to_dict(cfg),class_to_dict(train)))
             validate_training(args,cfg,train)
         return cfg,train,args
@@ -151,6 +151,7 @@ class ReferenceTracking(unittest.TestCase):
             setattr(env, name, torch.zeros(6, dtype=torch.long))
         for name in ('posture_correction', 'balance_catch', 'recovering'):
             setattr(env, name, torch.zeros(6, dtype=torch.bool))
+        env.catch_armed = torch.ones(6, dtype=torch.bool)
         for _ in range(9):
             env._update_recovery()
             self.assertEqual(env.recovering.tolist(), [False, True, True, False, False, False])
@@ -180,11 +181,27 @@ class ReferenceTracking(unittest.TestCase):
             env._update_recovery()
         self.assertFalse(env.recovering.any())
         self.assertGreaterEqual(env.command_steps_left[0].item(), round(1. / env.dt))
+        env.commands[0, 1] = .25
+        for _ in range(8):
+            env.base_ang_vel[0, 0] = 1.
+            env._update_recovery()
+            self.assertTrue(env.balance_catch[0])  # Spontaneous moving catches always trigger.
+            env.base_ang_vel[0, 0] = 0.
+            for _ in range(10):
+                env._update_recovery()
+            self.assertFalse(env.balance_catch[0])
+        self.assertGreater(env.relief_ticks[0], round(1.6 / env.dt))
+        for _ in range(40):
+            env._update_recovery()
+        self.assertTrue(env.catch_armed[0])
+        self.assertEqual(env.relief_ticks[0], 0)
+        self.assertTrue(((env._recovery_critic_features() >= 0) & (env._recovery_critic_features() <= 1)).all())
 
     def test_unphased_rewards_preserve_actual_hip_incentive_and_holding_torque(self):
         env = self.fixture()
         env.commands.zero_()
         env.recovering = torch.tensor([False, True, True, True, True, True])
+        env.balance_catch = torch.zeros_like(env.recovering)
         env.recovery_relief = env.recovering.float()
         env.hip_indices = [0, 4, 8, 12]
         env.leg_action_indices = [i for i in range(16) if i % 4 != 3]
@@ -201,6 +218,7 @@ class ReferenceTracking(unittest.TestCase):
         env.nominal_support_load = 48.
         env.wheel_normal_force = torch.zeros(6, 4)
         env.wheel_normal_force[:, 0] = 45.
+        env.loaded_wheels = env.wheel_normal_force > env.cfg.rewards.contact_force_threshold
         for fn in (env._reward_phase_clearance, env._reward_phase_support, env._reward_insufficient_support):
             cost = fn()
             self.assertGreater(cost[0], 0.)
@@ -243,6 +261,33 @@ class ReferenceTracking(unittest.TestCase):
         weight = env.cfg.rewards.recovery['posture_scrub_fraction']
         torch.testing.assert_close(env._reward_lateral_wheel_scrub(), torch.tensor([0., .5*weight, 0., 0., .5, 0.]))
 
+    def test_self_induced_catch_cannot_profit_from_skipping_an_ordinary_swing(self):
+        from robot_gym.envs.go2w.phase import targets
+        env = self.fixture()
+        env.commands[:] = torch.tensor([0., .25, 0.])
+        env.leg_action_indices = [i for i in range(16) if i % 4 != 3]
+        env.hip_indices = [0, 4, 8, 12]
+        env.default_dof_pos = env.dof_pos = torch.zeros(6, 16)
+        env.reference_pose_scales = torch.tensor([.08, .12, .12] * 4)
+        env.wheel_clearance = torch.zeros(6, 4)
+        env.nominal_support_load = 48.
+        env.wheel_normal_force = torch.full((6, 4), 48.)
+        env.balance_catch = env.recovering = torch.tensor([False, True] * 3)
+        env.recovery_relief = env.recovering.float()
+        scales = env.cfg.rewards.scales
+        for phase in torch.arange(80) / 80.:
+            env.desired_swing, env.desired_clearance = targets(phase.expand(6), env.commands,
+                torch.tensor([0., .5, .5, 0.]), .65, .05)
+            rate = (env._reward_phase_clearance() * scales.phase_clearance
+                    + env._reward_phase_support() * scales.phase_support
+                    + env._reward_reference_pose() * scales.reference_pose)
+            # Same nominal posture, nominal load and zero clearance. The physical catch may
+            # still use any foot; taking its discount earns less even at the prescribed apex.
+            self.assertLess(float(rate[1]), float(rate[0]))
+        # At tracking velocity the absolute return still favors continuing to a steady state.
+        tracking = sum(getattr(scales, 'tracking_' + axis) for axis in ('x', 'y', 'yaw'))
+        self.assertGreater(float((tracking + rate[1]) * env.dt), scales.termination * (1.-.995))
+
     def test_fresh_fixed_complete_and_rejects_loading(self):
         cfg,train,args=self.resolve()
         self.assertIsNone(getattr(args, 'resolved_checkpoint', None))
@@ -250,8 +295,8 @@ class ReferenceTracking(unittest.TestCase):
         for key in ('resume_path','load_run','checkpoint','checkpoint_load_cfg'):
             self.assertIsNone(getattr(train.runner,key))
         self.assertIsNone(cfg.training_resume)
-        self.assertEqual((cfg.env.num_envs,train.runner.num_steps_per_env,train.runner.max_iterations,train.runner.save_interval),(4096,64,2000,250))
-        self.assertEqual((train.algorithm.schedule,train.algorithm.learning_rate,train.algorithm.gamma,train.algorithm.lam),('fixed',3e-4,.995,.95))
+        self.assertEqual((cfg.env.num_envs,train.runner.num_steps_per_env,train.runner.max_iterations,train.runner.save_interval),(4096,64,2000,25))
+        self.assertEqual((train.algorithm.schedule,train.algorithm.learning_rate,train.algorithm.gamma,train.algorithm.lam),('fixed',1e-4,.995,.95))
         self.assertEqual(train.actor.distribution_cfg['init_std'],.4)
         self.assertTrue(cfg.sim.enable_self_collision)
         self.assertEqual(cfg.phase_guidance['apex_m'],.05)
@@ -268,7 +313,8 @@ class ReferenceTracking(unittest.TestCase):
             with patch.object(sys,'argv',['train','--task','go2w','--resume','--load_run',temp,'--checkpoint','1','--max_iterations','2']):
                 args=get_args()
             resumed,training=task_registry.get_cfgs('go2w')
-            update_cfg_from_args(resumed,training,args);validate_training(args,resumed,training)
+            resumed, training = update_cfg_from_args(resumed, training, args)
+            validate_training(args, resumed, training)
             self.assertEqual(resumed.config_version, cfg.config_version)
             self.assertEqual(training.runner.checkpoint_load_cfg,dict(actor=True,critic=True,optimizer=True,iteration=True))
             self.assertEqual(class_to_dict(resumed.rewards),class_to_dict(cfg.rewards))

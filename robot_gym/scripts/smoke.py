@@ -15,8 +15,17 @@ def check_selective_handover(env):
     delays = env.action_history[1:].clone()
     steps = env.episode_length_buf[1:].clone()
     tick = env.common_step_counter
+    fields = ("foot_contacts", "foot_normal_force", "base_contact", "nonfoot_contact_count",
+              "wheel_normal_force", "loaded_wheels", "wheel_contact_lateral_speed", "wheel_clearance")
+    preserved = {name: getattr(env, name)[1:].clone() for name in fields}
     env.reset_idx(env.all_env_ids[:1])
-    env._update_robot_state()
+    env._refresh_after_reset(env.all_env_ids[:1])
+    fast = {name: getattr(env, name).clone() for name in fields}
+    for name in fields:
+        torch.testing.assert_close(fast[name][1:], preserved[name], rtol=0., atol=0.)
+    env._update_robot_state()  # Compare every row with a new native manifold query.
+    for name in fields:
+        torch.testing.assert_close(fast[name], getattr(env, name))
     env.compute_observations()
     assert tick == env.common_step_counter and env.phase[0] == 0.
     assert env.reset_kind[0] == 2 and not env.action_history[0].any()
@@ -34,6 +43,8 @@ def check_selective_handover(env):
 def smoke(args):
     cfg, _ = task_registry.get_cfgs(args.task)
     cfg.env.num_envs = args.num_envs or 8
+    if args.seed is not None:
+        cfg.seed = args.seed
     if args.task == "go2w" and cfg.env.num_envs < 2:
         raise ValueError("Go2-W friction smoke needs at least two environments")
     if args.task == "go2w":
@@ -76,7 +87,9 @@ def smoke(args):
         dy = (ground(probe + pos.new_tensor([0, delta])) - native_z) / delta
         torch.testing.assert_close(-normals[..., :2] / normals[..., 2:], torch.stack((dx, dy), -1),
                                    atol=3e-5, rtol=1e-4)
-        vertical_gap = env.wheel_clearance / env.terrain_surface(env.foot_pos[..., :2])[1][..., 2]
+        from robot_gym.utils.diagnostics import cylinder_clearance
+        vertical_gap = cylinder_clearance(env.foot_pos, env.robot.get_links_quat(env.foot_link_indices_local),
+                                          *env.wheel_geometry, surface=env.terrain_surface, vertical=True)
         torch.testing.assert_close(vertical_gap.amin(1), torch.full_like(height, .003), atol=1e-4, rtol=0.)
         torch.testing.assert_close(env.terrain_kind, env.terrain_reset_kind)
     action = torch.zeros((env.num_envs, env.num_actions), device=env.device)

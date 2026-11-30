@@ -63,7 +63,13 @@ def source_identity(root):
             ["git", *args], cwd=root, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE
         )
 
-    diff = git("diff", "HEAD", "--binary")
+    unknown = dict(head=None, branch=None, status=None, dirty_diff_sha256=None, untracked_sha256={})
+    if not (Path(root) / ".git").exists():
+        return unknown
+    try:
+        diff = git("diff", "HEAD", "--binary")
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        return unknown
     untracked = {}
     for name in (
         git("ls-files", "--others", "--exclude-standard", "-z").decode().split("\0")
@@ -98,7 +104,7 @@ def manifest(root, checkpoint, urdf, env_cfg, train_cfg, overrides, reference):
         "saved_reference_config": reference,
         "conventions": {
             "quaternion": "wxyz; link to world",
-            "base_rpy_legacy": "Genesis intrinsic XYZ, radians; NOT ROS extrinsic xyz RPY",
+            "base_rpy": "Body roll, pitch and heading (extrinsic xyz), radians",
             "control_torques": "Genesis get_dofs_control_force: recomputed current-state control force, force-range clamped; not stored integration impulse",
             "substeps": "max absolute control-force API reading after each of four 0.005 s scene steps",
             "heading": "atan2 of world projection of body +X",

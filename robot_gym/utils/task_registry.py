@@ -55,15 +55,15 @@ class TaskRegistry:
 
     def __init__(self):
         self.task_classes: dict[str, Type[BaseTask]] = {}
-        self.env_cfgs: dict[str, LeggedRobotCfg] = {}
-        self.train_cfgs: dict[str, LeggedRobotCfgPPO] = {}
+        self.env_cfgs: dict[str, LeggedRobotCfg | type[LeggedRobotCfg]] = {}
+        self.train_cfgs: dict[str, LeggedRobotCfgPPO | type[LeggedRobotCfgPPO]] = {}
 
     def register(
         self,
         name: str,
         task_class: Type[BaseTask],
-        env_cfg: LeggedRobotCfg,
-        train_cfg: LeggedRobotCfgPPO,
+        env_cfg: LeggedRobotCfg | type[LeggedRobotCfg],
+        train_cfg: LeggedRobotCfgPPO | type[LeggedRobotCfgPPO],
     ):
         self.task_classes[name] = task_class
         self.env_cfgs[name] = env_cfg
@@ -78,8 +78,12 @@ class TaskRegistry:
         if name not in self.env_cfgs or name not in self.train_cfgs:
             raise ValueError(f"Configs for task '{name}' not found.")
 
-        env_cfg = copy.deepcopy(self.env_cfgs[name])
-        train_cfg = copy.deepcopy(self.train_cfgs[name])
+        # Classes defer asset-specific defaults until this task is selected.
+        # Registered instances may contain user overrides and must be copied.
+        env = self.env_cfgs[name]
+        training = self.train_cfgs[name]
+        env_cfg = env() if isinstance(env, type) else copy.deepcopy(env)
+        train_cfg = training() if isinstance(training, type) else copy.deepcopy(training)
 
         if hasattr(train_cfg, "seed"):
             env_cfg.seed = train_cfg.seed
@@ -98,7 +102,7 @@ class TaskRegistry:
             selected_run if selected_run is not None else -1,
             args.checkpoint if args.checkpoint is not None else -1,
         )).resolve()
-        config_path = Path(getattr(args, "reference_config", None) or checkpoint.with_name("config.yaml")).resolve()
+        config_path = checkpoint.with_name("config.yaml")
         with config_path.open(encoding="utf-8") as stream:
             saved = yaml.safe_load(stream)
         if not isinstance(saved, dict) or not all(isinstance(saved.get(k), dict) for k in ("env_cfg", "train_cfg")):
@@ -114,23 +118,34 @@ class TaskRegistry:
             "actor": ["policy"], "critic": ["critic"]
         }:
             raise ValueError("Saved estimator requires separate policy and clean critic groups")
+        task_class = self.get_task_class(args.task)
+        restore = getattr(task_class, "restore_saved_config", None)
+        versioned_width = getattr(task_class, "critic_width_for_version", None)
         for key in ("num_observations", "num_actions", "num_privileged_obs"):
             expected = getattr(defaults.env, key)
-            if key == "num_observations":
-                expected = self.get_task_class(args.task).replay_observation_dim(saved["env_cfg"], expected)
+            if key == "num_privileged_obs" and versioned_width:
+                expected = versioned_width(saved["env_cfg"].get("config_version", 0))
             if key == "num_privileged_obs" and has_estimator and expected is None:
                 expected = defaults.env.num_observations
                 if key not in saved["env_cfg"]["env"]:
                     raise ValueError("Saved estimator is missing its clean critic dimension")
             if saved["env_cfg"].get("env", {}).get(key, expected) != expected:
                 raise ValueError(f"Saved {key} conflicts with the registered {args.task} interface")
-        restore = getattr(self.get_task_class(args.task), "restore_saved_config", None)
         if restore is not None:
             env_cfg, train_cfg = restore(saved)
         else:
             # Other robots retain their existing optional-field import behavior.
             env_cfg, train_cfg = defaults, training_defaults
             update_class_from_dict(env_cfg, saved["env_cfg"])
+            if "physics_state_version" not in saved["env_cfg"]:
+                env_cfg.physics_state_version = 1
+                env_cfg.terrain.spawn_jitter_fraction = 0.
+                env_cfg.terrain.wavelength_range_m = None
+                if env_cfg.terrain.mode == "mild":
+                    terrain = saved["env_cfg"].get("terrain", {})
+                    env_cfg.terrain.patch_size_m = terrain.get("patch_size_m", [32., 48.])
+                    env_cfg.terrain.spawn_fractions = terrain.get("spawn_fractions", [.8, .1, .1])
+                    env_cfg.terrain.relief_m = terrain.get("relief_m", .01)
             update_class_from_dict(train_cfg, saved["train_cfg"])
             # The saved scale names define the reward function. Inheriting a newly
             # added term here would change the objective on the first resumed step.
@@ -154,9 +169,8 @@ class TaskRegistry:
         if getattr(args, "estimator_init", False):
             raise ValueError("--estimator_init is training-only; replay requires saved estimator weights")
         env_cfg, train_cfg, checkpoint = self.load_saved_run(args, replay=True)
-        args._replay_restored = True
         args.resolved_checkpoint = str(checkpoint)
-        update_cfg_from_args(env_cfg, train_cfg, args)
+        env_cfg, train_cfg = update_cfg_from_args(env_cfg, train_cfg, args, replay=True)
         if args.episode_length_s is not None:
             env_cfg.env.episode_length_s = args.episode_length_s
         env_cfg.seed = args.seed if args.seed is not None else train_cfg.seed
@@ -171,7 +185,7 @@ class TaskRegistry:
         env_cfg: LeggedRobotCfg | None = None,
         initial_command=None,
     ) -> Tuple[BaseTask, LeggedRobotCfg]:
-        """Build and seed the task, then pin an optional command before the first reset."""
+        """Build from the supplied resolved config, or resolve CLI defaults when omitted."""
 
         if args is None:
             args = get_args()
@@ -179,18 +193,12 @@ class TaskRegistry:
         task_class = self.get_task_class(name)
 
         if env_cfg is None:
-            env_cfg, train_cfg = self.get_cfgs(name)
+            env_cfg, training = self.get_cfgs(name)
+            env_cfg, _ = update_cfg_from_args(env_cfg, training, args)
         else:
-            env_cfg = copy.deepcopy(env_cfg)
-            train_cfg = None
-
-        # Apply CLI overrides
-        env_cfg, train_cfg = update_cfg_from_args(env_cfg, train_cfg, args)
-        if getattr(args, "training_diagnostics", False):
-            env_cfg.env.record_command_families = True
-
-        if getattr(args, "seed", None) is not None:
-            env_cfg.seed = args.seed
+            if env_cfg.asset.name != self.env_cfgs[name].asset.name:
+                raise ValueError(f"Configuration asset {env_cfg.asset.name!r} conflicts with task {name!r}")
+            env_cfg = copy.deepcopy(env_cfg)  # The caller already resolved this config.
 
         if getattr(env_cfg, "seed", None) is not None:
             set_seed(env_cfg.seed)
@@ -217,7 +225,7 @@ class TaskRegistry:
         log_root: str | None = "default",
         save_config: bool = True,
     ) -> Tuple[OnPolicyRunner, LeggedRobotCfgPPO]:
-        """Construct native PPO and restore the selected learning state before any updates."""
+        """Construct native PPO from a resolved config and load the selected native state."""
 
         if args is None:
             args = get_args()
@@ -226,14 +234,13 @@ class TaskRegistry:
         if train_cfg is None:
             if name is None:
                 raise ValueError("Either 'name' or 'train_cfg' must be provided.")
-            _, train_cfg = self.get_cfgs(name)
+            cfg, train_cfg = self.get_cfgs(name)
+            _, train_cfg = update_cfg_from_args(cfg, train_cfg, args)
         else:
             train_cfg = copy.deepcopy(train_cfg)
             if name is not None:
                 print(f"'train_cfg' provided -> ignoring 'name={name}'")
 
-        # Apply CLI overrides
-        _, train_cfg = update_cfg_from_args(None, train_cfg, args)
         if save_config:
             type(env).validate_training(args, env.cfg, train_cfg)
 

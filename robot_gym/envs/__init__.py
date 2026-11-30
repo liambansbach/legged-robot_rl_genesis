@@ -9,6 +9,6 @@ from robot_gym.envs.go2w.go2w_env import Go2WEnv
 from robot_gym.utils.task_registry import task_registry
 
 
-task_registry.register("dodo", DodoEnv, DodoCfg(), DodoCfgPPO())
-task_registry.register("go2", LeggedRobot, GO2Cfg(), GO2CfgPPO())
-task_registry.register("go2w", Go2WEnv, GO2WCfg(), GO2WCfgPPO())
+task_registry.register("dodo", DodoEnv, DodoCfg, DodoCfgPPO)
+task_registry.register("go2", LeggedRobot, GO2Cfg, GO2CfgPPO)
+task_registry.register("go2w", Go2WEnv, GO2WCfg, GO2WCfgPPO)

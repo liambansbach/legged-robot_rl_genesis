@@ -59,6 +59,6 @@ Each prefix has `_sample_s` and `_state_s` (grid time and selected state time), 
 
 Training maps motors by name. It samples a session median for gyro bias and replays synchronized, linearly detrended residuals from the folded interval. The intervals measure quiet-state scatter and temporal correlation. The additional speed-dependent encoder uncertainty is a bounded training assumption. [Sensor model](../../../robot_gym/envs/go2w/sensors.py)
 
-Both retained models use the same 13 mesh files in `dae/`; none was removed.
+Both retained models use the same 13 mesh files in `dae/`.
 Case-sensitive names, relative references and authored attribution are retained.
 The current portable policy includes that complete dependency closure.

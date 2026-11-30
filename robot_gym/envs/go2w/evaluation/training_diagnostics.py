@@ -148,6 +148,7 @@ class TrainingDiagnostics:
     def reset_aggregates(self):
         self.rollout = {}
         self.rewards = None
+        self.recovery_by_family = None
         self.kl = []
         self.measured_kl = []
         self.ppo_clip = []
@@ -251,6 +252,13 @@ class TrainingDiagnostics:
         summary = torch.stack((masks.sum(0), values.sum(0), (values < 0).sum(0),
                                (-values.clamp_max(0)).sum(0)), dim=1).float()
         self.rewards = summary if self.rewards is None else self.rewards + summary
+        if hasattr(self.env, "catch_outside_disturbance"):
+            recover = self.env.recovering
+            fallen = self.env.reset_buf.bool() & ~self.env.time_out_buf
+            values = torch.stack((recover, self.env.balance_catch, self.env.catch_outside_disturbance,
+                                  raw.detach() * recover, fallen, fallen & recover), dim=1)
+            summary = masks.float().T @ values
+            self.recovery_by_family = summary if self.recovery_by_family is None else self.recovery_by_family + summary
 
     def install(self, alg):
         original_act, original_step, original_update = (
@@ -378,6 +386,23 @@ class TrainingDiagnostics:
                    "rms_roll_pitch_rad": (v[3:5]/v[0]).sqrt().tolist()}
             for name, v in zip(self.families, self.posture) if v[0] > 0}
         row["posture_scope"] = "Valid rollout states by current command family, including command transients; base quaternion extrinsic xyz, not mesh tilt"
+        if self.recovery_by_family is not None:
+            # Constant infinite-horizon continuation value equal to an immediate terminal cost.
+            threshold = self.env.reward_scales["termination"] * (1. - alg.gamma)
+            row["fall_break_even_reward_per_tick"] = threshold
+            row["recovery_by_family"] = {}
+            for name, v in zip(("all", "unlabelled_initial", *self.families), self.recovery_by_family.tolist()):
+                if name not in rewards:
+                    continue
+                recovery, catching, outside, reward_sum, falls, recovery_falls = v
+                row["recovery_by_family"][name] = {
+                    "recovery_s": recovery * self.env.dt, "catch_s": catching * self.env.dt,
+                    "catch_outside_disturbance_s": outside * self.env.dt,
+                    "recovery_fraction": recovery / rewards[name]["sample_count"],
+                    "recovery_raw_nonterminal_mean": reward_sum / recovery if recovery else None,
+                    "falls": int(falls), "falls_in_recovery": int(recovery_falls),
+                }
+            row["catch_window_definition"] = "During a push or the following second, or the first second after a nonnominal reset. All catches may trigger recovery."
         if self.scrubbing is not None and self.scrubbing[0] > 0:
             n, clipped, speed2, clipped_speed2 = self.scrubbing.tolist()
             contact_speed = hasattr(self.env, "wheel_contact_lateral_speed")

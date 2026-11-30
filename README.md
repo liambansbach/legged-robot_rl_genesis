@@ -2,7 +2,7 @@
 
 Dodo balances on two legs, Unitree Go2 walks on four, and Go2-W has a wheel at the end of each leg. Ask all three to move forward at 0.3 m/s and each has a different balance problem to solve. This project uses the Genesis physics simulator and RSL-RL's implementation of Proximal Policy Optimization (PPO) to train their controllers. All three trained policies are included, so you can drive a robot before training one yourself.
 
-[Features](#features) · [Install](#install) · [Try a policy](#replay-a-published-policy) · [How it works](#how-a-command-becomes-motion) · [Train your own](#train-your-own-policy)
+[Features](#features) · [Install](#install) · [Try a policy](#replay-a-published-policy) · [How it works](#how-a-command-becomes-motion) · [Train your own](#train-your-own-policy) · [Add a robot](#add-a-robot)
 
 ## Features
 
@@ -209,6 +209,12 @@ legged-robot_rl_genesis/
 └── requirements-export.txt    # Optional ONNX dependencies
 ```
 
-To add a robot, start with its URDF and meshes, define its task config and register a name. That name works with the same train and play commands. [Add a robot](docs/velocity_estimator.md#another-robot) · [Go2-W training and evaluation](docs/go2w_training.md)
+## Add a robot
 
-The task, config and registry structure draws on [Unitree RL Gym](https://github.com/unitreerobotics/unitree_rl_gym/tree/main). For questions about the project, contact [Liam Bansbach](mailto:liam.bansbach@tum.de).
+1. Place the URDF or MJCF and referenced meshes in `ressources/robots/<robot>/`. List the contact links explicitly and check the movable joint order.
+2. Subclass `LeggedRobotCfg` and `LeggedRobotCfgPPO`. Define the reference pose, motor limits, PD gains, observation dimensions and reward scales. Uniform gains can be scalars. The default speed limits come from the URDF. [Go2 configuration](robot_gym/envs/go2/go2_config.py)
+3. Use `LeggedRobot` for standard locomotion, or subclass it for robot-specific rewards and state. `BaseTask` provides the Genesis lifecycle and batched RSL-RL interface. Register the task and its config classes with `task_registry.register("my_robot", MyEnv, MyCfg, MyCfgPPO)`. [Dodo example](robot_gym/envs/dodo/dodo_env.py) · [Task registration](robot_gym/envs/__init__.py)
+
+Train, replay and export use the same commands across tasks. Nominal evaluation and estimator comparison are available for the built-in tasks. The recovery screen and truth-stage actor warm-start are specific to Go2-W. [Go2-W training and evaluation](docs/go2w_training.md) · [Optional estimator](docs/velocity_estimator.md)
+
+For source attribution, asset provenance and unresolved permissions, see the [third-party notices](THIRD_PARTY_NOTICES.md). For questions about the project, contact [Liam Bansbach](mailto:liam.bansbach@tum.de).

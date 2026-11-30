@@ -5,6 +5,7 @@ import torch
 from genesis.utils.geom import inv_quat, transform_by_quat
 
 from robot_gym.envs.base.legged_robot import LeggedRobot
+from . import go2w_config
 
 
 def lateral_wheel_center_velocity(link_quat, link_vel, link_ang, geometry):
@@ -142,43 +143,19 @@ def push_moment(force, height):
 
 
 class Go2WEnv(LeggedRobot):
-    phase_guided = True  # Capability exposed to shared diagnostics.
-
-    @staticmethod
-    def replay_observation_dim(saved, default):
-        from .go2w_config import validate_schema
-        validate_schema(saved)
-        return default
-
-    @staticmethod
-    def restore_saved_config(saved):
-        from .go2w_config import restore_saved_config
-        return restore_saved_config(saved)
-
-    @staticmethod
-    def add_arguments(parser):
-        from .go2w_config import add_arguments
-        add_arguments(parser)
-
-    @staticmethod
-    def configure(env_cfg, train_cfg, args):
-        from .go2w_config import configure
-        configure(env_cfg, train_cfg, args)
-
-    @staticmethod
-    def prepare_resume(env_cfg, train_cfg, checkpoint, args):
-        from .go2w_config import prepare_resume
-        prepare_resume(env_cfg, train_cfg, checkpoint, args)
+    add_arguments = staticmethod(go2w_config.add_arguments)
+    configure = staticmethod(go2w_config.configure)
+    restore_saved_config = staticmethod(go2w_config.restore_saved_config)
+    validate_training = staticmethod(go2w_config.validate_training)
+    critic_width_for_version = staticmethod(go2w_config.critic_width)
 
     @staticmethod
     def configure_evaluation(cfg, args):
-        from .deployment import select_transfer_dynamics
-        select_transfer_dynamics(cfg, args)
-
-    @staticmethod
-    def validate_training(args, env_cfg, train_cfg):
-        from .go2w_config import validate_training
-        validate_training(args, env_cfg, train_cfg)
+        cfg.phase_guidance["randomize_reset"] = False
+        cfg.control.armature_override = None
+        if getattr(cfg.init_state, "stand_reset", None) and getattr(args, "eval_mode", None) != "recovery_screen":
+            cfg.init_state.stand_reset["probabilities"] = [1., 0., 0.]
+            cfg.terrain.mode = "plane"
 
     def setup_runner(self, runner):
         if getattr(self.cfg, "training_resume", None) and runner.logger.log_dir is not None:
@@ -209,13 +186,6 @@ class Go2WEnv(LeggedRobot):
         from .evaluation.training_diagnostics import verify_resume_state
         state = verify_resume_state(runner, runner.checkpoint_path)
         scales = class_to_dict(self.cfg.rewards.scales)
-        if getattr(args, "resume_current_reward_scales", False):
-            if scales != args._go2w_current_reward_scales:
-                raise ValueError("Current reward scales were overwritten during native loading")
-        if getattr(args, "resume_current_rewards", False):
-            if (class_to_dict(self.cfg.rewards) != args._go2w_current_rewards
-                    or self.cfg.config_version != args._go2w_current_version):
-                raise ValueError("Current rewards/schema were overwritten during native loading")
         expected = {k: v if k in self.cfg.rewards.discrete_reward_names else v * self.dt
                     for k, v in scales.items() if v}
         if (self.reward_scales.keys() != expected.keys()
@@ -239,7 +209,7 @@ class Go2WEnv(LeggedRobot):
 
     def training_metadata(self):
         from .deployment import transfer_contract
-        from .straight_motion import CRITIC_REFERENCE_FIELDS
+        from .straight_motion import CRITIC_REFERENCE_FIELDS, CRITIC_RECOVERY_FIELDS
         resume = self.cfg.training_resume
         return {
             "initialization": (resume["state"] if resume
@@ -252,6 +222,7 @@ class Go2WEnv(LeggedRobot):
             "geometric_supervision": {
                 "actor_inputs": self.num_obs, "critic_inputs": self.num_privileged_obs,
                 "critic_relative_fields": list(CRITIC_REFERENCE_FIELDS),
+                "critic_recovery_fields": list(CRITIC_RECOVERY_FIELDS) if self.cfg.config_version >= 6 else [],
                 "parameters": dict(self.cfg.straight_motion),
                 "reference": "Fixed command-onset line/heading; any changed command (including speed) or episode reset relatches; identical values, pushes, getters and PPO boundaries do not",
                 "bootstrap": "Native RSL-RL 5.5.1 timeouts use pre-step transition values with the old reference; next observations use the reset reference; rollout-end values use the current reference",
@@ -327,149 +298,27 @@ class Go2WEnv(LeggedRobot):
                                        'not final motor torques')
         return metadata
 
-    def velocity_estimator_spec(self):
-        """Wheel angles stay excluded; all wheel speeds and issued actions remain."""
-        legs, joints = len(self.leg_action_indices), self.num_actions
-        blocks = [("body_gyro", 3, "rad/s", self.obs_scales.ang_vel),
-                  ("projected_gravity", 3, "unit vector", 1.),
-                  ("command", 3, "m/s, m/s, rad/s", self.commands_scale.tolist()),
-                  ("leg_position_offset", legs, "rad", self.obs_scales.dof_pos),
-                  ("joint_velocity", joints, "rad/s", self.obs_scales.dof_vel),
-                  ("previous_issued_clipped_action", joints, "dimensionless", 1.),
-                  ("demand_phase", 2, "dimensionless", 1.)]
-        from robot_gym.utils.velocity_estimator import feature_spec
-        return feature_spec(self, blocks, {"command", "previous_issued_clipped_action", "demand_phase"})
-
-    def update_task_state(self):
-        self.straight_reference.advance(self.base_pos, self.base_quat, self.dt)
-        if hasattr(self, 'recovering'):
-            self._update_recovery()
-            hip_load = self.torques[:, self.hip_indices].abs()
-            self.hip_load_samples.add_(1)
-            self.hip_squared_load.add_(hip_load.square())
-            torch.maximum(self.hip_peak_load, hip_load, out=self.hip_peak_load)
-            self.hip_loaded_ticks.add_(hip_load > self.cfg.rewards.recovery['hip_load_threshold_nm'])
-        diagnostics = getattr(self, 'training_diagnostics', None)
-        if diagnostics is not None:
-            for key, value in self.straight_reference.diagnostics().items():
-                diagnostics.add(key, value)
-        from .phase import targets
-        c = self.cfg.phase_guidance
-        self.desired_swing, self.desired_clearance = targets(
-            self.phase, self.commands, self.phase_offsets, c["stance_fraction"], c["apex_m"])
-        contacts = self.robot.get_contacts(exclude_self_contact=False, is_padded=True)
-        self.undesired_self_pair_count = undesired_self_contacts(
-            contacts, self.robot.link_start, self.self_contact_pairs,
-            self.cfg.rewards.contact_force_threshold)
-
-    def _post_physics_step_callback(self):
-        super()._post_physics_step_callback()
-        # Reward/capture used the phase observed by the action just integrated.
-        # Only now advance to the next boundary. Getters never advance phase.
-        self.phase.add_(self.dt / self.cfg.phase_guidance["period_s"]).remainder_(1.)
-
-    def capture_task_state(self):
-        state = self.straight_reference.diagnostics()
-        if hasattr(self, 'terrain_kind'):
-            state['terrain_kind'] = self.terrain_kind.clone()
-        if hasattr(self, 'wheel_contact_lateral_speed'):
-            state['wheel_contact_lateral_speed'] = self.wheel_contact_lateral_speed.clone()
-        if hasattr(self, 'recovering'):
-            for name in ('reset_kind', 'posture_correction', 'balance_catch', 'recovering'):
-                state[name] = getattr(self, name).clone()
-        if hasattr(self, 'push_event_duration_steps'):
-            for name in ('push_event_tier', 'push_event_duration_steps', 'push_event_impulse_ns'):
-                state[name] = getattr(self, name).clone()
-        if hasattr(self, 'command_sampling_tier'):
-            state['command_sampling_tier'] = self.command_sampling_tier.clone()
-        state.update(undesired_self_pair_count=self.undesired_self_pair_count.clone(),
-                     nonfoot_ground_link_count=self.nonfoot_ground_link_count.clone())
-        state.update(phase=self.phase.clone(), desired_clearance=self.desired_clearance.clone(),
-                     desired_swing=self.desired_swing.clone(), wheel_thigh_dx=self.wheel_thigh_dx.clone())
-        if self.cfg.env.capture_precision:
-            state["wheel_center_body"] = self.wheel_center_body.clone()
-        if getattr(self.cfg.env, "capture_closed_loop", False):
-            # Preserve the issued/delayed action and cached loads before reset clears them.
-            state["applied_actions"] = self.applied_actions.clone()
-            state["wheel_normal_force"] = self.wheel_normal_force.clone()
-            state["loaded_wheels"] = self.loaded_wheels.clone()
-        if getattr(self.cfg.env, "capture_precision", False):
-            for name in ("wheel_clearance", "wheel_link_quat", "wheel_reposition_velocity_body", "wheel_center_lateral_speed"):
-                state[name] = getattr(self, name).clone()
-        return state
-
-    def reset(self):
-        if not getattr(self.cfg.init_state, 'stand_reset', None):
-            return super().reset()
-        # First inference at handover sees measured q, zero issued action and phase zero.
-        self.reset_idx(self.all_env_ids)
-        self.reset_buf.zero_()
-        self.time_out_buf.zero_()
-        self._update_robot_state()
-        self.compute_observations()
-        return self.get_observations(), self.extras
-
-    def reset_idx(self, env_ids):
-        if len(env_ids) == 0:
-            return
-        env_ids = torch.as_tensor(env_ids, dtype=torch.long, device=self.device)
-        if getattr(self, 'quiet_sensors', None) is not None and self.add_noise:
-            self.quiet_sensors.reset(env_ids, self.common_step_counter)
-        if hasattr(self, 'recovering'):
-            # A new episode has no preceding motion command to release.
-            self.commands[env_ids] = 0.
-            ticks = self.hip_load_samples[env_ids, None].clamp_min(1)
-            rms = (self.hip_squared_load[env_ids] / ticks).sqrt().mean(0)
-            peak = self.hip_peak_load[env_ids].amax(0)
-            duration = self.hip_loaded_ticks[env_ids].float().mean(0) * self.dt
-        super().reset_idx(env_ids)
-        if hasattr(self, 'recovering'):
-            for col, joint in enumerate(self.hip_indices):
-                leg = self.joint_names[joint].split('_')[0]
-                self.extras['episode'][f'{leg}_hip_rms_Nm'] = rms[col]
-                self.extras['episode'][f'{leg}_hip_peak_Nm'] = peak[col]
-                self.extras['episode'][f'{leg}_hip_above_threshold_s'] = duration[col]
-            self.hip_squared_load[env_ids] = 0.
-            self.hip_peak_load[env_ids] = 0.
-            self.hip_loaded_ticks[env_ids] = 0
-            self.hip_load_samples[env_ids] = 0
-            for timer in (self.hip_error_ticks, self.hip_settle_ticks, self.catch_settle_ticks,
-                          self.recovery_ticks, self.relief_ticks, self.posture_correction, self.balance_catch,
-                          self.recovering, self.recovery_relief):
-                timer[env_ids] = 0
-            if self.command_resampling_enabled and getattr(self, '_fixed_command', None) is None:
-                post_stand = env_ids[self.reset_kind[env_ids] != 0]
-                self._hold_standing(post_stand, self.cfg.commands.long_stand_duration_range)
-        # Shared reset has changed simulator pose, but cached base buffers still
-        # describe the terminal state. Latch only these environments at their
-        # actual new pose, after the terminal reward/capture has completed.
-        self.straight_reference.set_command(
-            self.commands, self.robot.get_pos(), self.robot.get_quat(), env_ids, reset=True)
-        self.phase[env_ids] = (torch.rand(len(env_ids), device=self.device)
-                              if self.cfg.phase_guidance["randomize_reset"] else 0.)
-        # Installed Genesis 1.4.1 Scene.reset restores state, retaining DOF info
-        # (including build-time armature samples) and link mass/COM/inertia.
-        self.wheel_clearance[env_ids] = 0
-        self.wheel_normal_force[env_ids] = 0
-        self.loaded_wheels[env_ids] = False
-        self.wheel_center_lateral_speed[env_ids] = 0
-        if hasattr(self, 'wheel_contact_lateral_speed'):
-            self.wheel_contact_lateral_speed[env_ids] = 0
-
-    def _reset_root_states(self, env_ids):
-        super()._reset_root_states(env_ids)
-        if not (getattr(self.cfg.init_state, 'stand_reset', None) or self.height_samples is not None):
-            return
-        from robot_gym.utils.diagnostics import cylinder_clearance
-        # Genesis setters refresh forward kinematics without integrating any environment.
-        feet = self.robot.get_links_pos(self.foot_link_indices_local, envs_idx=env_ids)
-        quat = self.robot.get_links_quat(self.foot_link_indices_local, envs_idx=env_ids)
-        gaps = cylinder_clearance(feet, quat, *self.wheel_geometry,
-                                  surface=self.terrain_surface, vertical=True)
-        pos = self.robot.get_pos(envs_idx=env_ids)
-        clearance = self.cfg.init_state.pos[2] - self.cfg.rewards.base_height_target
-        pos[:, 2] += clearance - gaps.amin(dim=1)
-        self.robot.set_pos(pos, envs_idx=env_ids, zero_velocity=False)
+    def validate_asset(self):
+        from .go2w_config import check_target_intervals
+        check_target_intervals(self.cfg, self.urdf_reader)
+        import math
+        p = self.cfg.phase_guidance
+        if (self.cfg.env.num_observations != 58 or self.cfg.env.num_actions != 16
+                or not math.isfinite(p["period_s"]) or p["period_s"] <= self.cfg.sim.dt * self.cfg.control.decimation
+                or not .5 < p["stance_fraction"] < 1 or not 0 < p["apex_m"] < float("inf")
+                or set(p["offsets"]) != set(self.cfg.asset.foot_link_names)):
+            raise ValueError("Go2-W requires 58/16 dimensions, finite phase timing/height and all four named wheels")
+        offsets = p["offsets"]
+        if (offsets["FL_foot"] != offsets["RR_foot"] or offsets["FR_foot"] != offsets["RL_foot"]
+                or (offsets["FR_foot"] - offsets["FL_foot"]) % 1 != .5):
+            raise ValueError("Go2-W sagittal symmetry requires half-cycle diagonal offsets")
+        if self.cfg.control.armature is not None:
+            radii = [float(self.urdf_reader.root.find(
+                f"link[@name='{name}']/collision/geometry/cylinder").get("radius"))
+                for name in self.cfg.asset.foot_link_names]
+            if len(set(radii)) != 1:
+                raise ValueError("Go2-W contact-height metadata requires equal wheel radii")
+            self.cfg.asset.contact_height = radii[0]
 
     def _build_control_tensors(self):
         super()._build_control_tensors()
@@ -509,48 +358,6 @@ class Go2WEnv(LeggedRobot):
                 "Pure-lateral magnitudes must fit both signs of the command range"
             )
 
-    def _init_stand_resets(self):
-        cfg = self.cfg.init_state.stand_reset
-        self.reset_kind = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
-        self.hip_indices = [self.joint_names.index(side + '_hip_joint') for side in ('FL', 'FR', 'RL', 'RR')]
-        self.reset_templates = torch.tensor([
-            [row[name] if i in self.leg_action_indices else 0. for i, name in enumerate(self.joint_names)]
-            for row in cfg['templates_rad'].values()], device=self.device)
-        self.reset_probabilities = torch.tensor(cfg['probabilities'], device=self.device)
-
-    def _sample_reset_positions(self, env_ids):
-        if not hasattr(self, 'reset_templates'):
-            return super()._sample_reset_positions(env_ids)
-        cfg = self.cfg.init_state.stand_reset
-        n = len(env_ids)
-        override = getattr(self, 'reset_kind_override', None)
-        kind = (torch.multinomial(self.reset_probabilities, n, replacement=True) if override is None
-                else override[env_ids])
-        self.reset_kind[env_ids] = kind
-        source = torch.randint(len(self.reset_templates), (n,), device=self.device)
-        residual = self.reset_templates[source]
-        # Preserve the measured four-leg stance and both side signs on each axle.
-        scale = torch.empty(n, 2, device=self.device).uniform_(*cfg['hip_axle_scale'])
-        residual[:, self.hip_indices] *= scale.repeat_interleave(2, dim=1)
-        residual *= (kind != 0)[:, None]
-        amplitude = self.cfg.init_state.joint_position_noise
-        if self.cfg.config_version >= 5 and amplitude:
-            legs = self.leg_action_indices
-            residual[:, legs] += torch.empty(n, len(legs), device=self.device).uniform_(-amplitude, amplitude)
-        hips = residual[:, self.hip_indices]
-        side = torch.randint(4, (n, 1), device=self.device)
-        challenge = torch.empty(n, 1, device=self.device).uniform_(*cfg['challenge_hip_rad'])
-        selected = hips.gather(1, side)
-        hips.scatter_(1, side, torch.where(kind[:, None] == 2, challenge * selected.sign(), selected))
-        residual[:, self.hip_indices] = hips
-        # Matched material comparisons request identical starts for named screen rows.
-        pairs = getattr(self, 'reset_pairs', None)
-        if pairs and len(env_ids) == self.num_envs and torch.equal(env_ids, self.all_env_ids):
-            source, target = zip(*pairs)
-            residual[list(target)] = residual[list(source)]
-            self.reset_kind[list(target)] = self.reset_kind[list(source)]
-        return self.default_dof_pos + residual
-
     def _init_buffers(self):
         super()._init_buffers()
         self.quiet_sensors = None
@@ -558,7 +365,8 @@ class Go2WEnv(LeggedRobot):
             from pathlib import Path
             from .sensors import QuietSensors
             path = Path(self.urdf_reader.robot_file_path_absolute).parent.parent / self.cfg.noise.quiet_trace
-            self.quiet_sensors = QuietSensors(path, self.joint_names, self.num_envs, self.device)
+            self.quiet_sensors = QuietSensors(path, self.joint_names, self.num_envs, self.device,
+                                              getattr(self.cfg.noise, 'velocity_input_error', None))
         if hasattr(self, 'reset_kind'):
             self.hip_error_ticks = torch.zeros_like(self.reset_kind)
             self.hip_settle_ticks = torch.zeros_like(self.reset_kind)
@@ -569,6 +377,9 @@ class Go2WEnv(LeggedRobot):
             self.balance_catch = torch.zeros_like(self.posture_correction)
             self.recovering = torch.zeros_like(self.posture_correction)
             self.recovery_relief = torch.zeros(self.num_envs, device=self.device)
+            self.catch_armed = torch.ones_like(self.recovering)
+            self.catch_outside_disturbance = torch.zeros_like(self.recovering)
+            self.disturbance_ticks_left = torch.zeros_like(self.reset_kind)
             self.hip_squared_load = torch.zeros(self.num_envs, len(self.hip_indices), device=self.device)
             self.hip_peak_load = torch.zeros_like(self.hip_squared_load)
             self.hip_loaded_ticks = torch.zeros_like(self.hip_squared_load, dtype=torch.long)
@@ -623,51 +434,23 @@ class Go2WEnv(LeggedRobot):
         self.nominal_support_load = sum(float(m.get("value")) for m in
             self.urdf_reader.root.findall("link/inertial/mass")) * abs(self.cfg.sim.gravity[2]) / 4
 
-    def validate_asset(self):
-        from .go2w_config import check_target_intervals
-        check_target_intervals(self.cfg, self.urdf_reader)
-        import math
-        p = self.cfg.phase_guidance
-        if (self.cfg.env.num_observations != 58 or self.cfg.env.num_actions != 16
-                or not math.isfinite(p["period_s"]) or p["period_s"] <= self.cfg.sim.dt * self.cfg.control.decimation
-                or not .5 < p["stance_fraction"] < 1 or not 0 < p["apex_m"] < float("inf")
-                or set(p["offsets"]) != set(self.cfg.asset.foot_link_names)):
-            raise ValueError("Go2-W requires 58/16 dimensions, finite phase timing/height and all four named wheels")
-        offsets = p["offsets"]
-        if (offsets["FL_foot"] != offsets["RR_foot"] or offsets["FR_foot"] != offsets["RL_foot"]
-                or (offsets["FR_foot"] - offsets["FL_foot"]) % 1 != .5):
-            raise ValueError("Go2-W sagittal symmetry requires half-cycle diagonal offsets")
-        if self.cfg.control.armature is not None:
-            radii = [float(self.urdf_reader.root.find(
-                f"link[@name='{name}']/collision/geometry/cylinder").get("radius"))
-                for name in self.cfg.asset.foot_link_names]
-            if len(set(radii)) != 1:
-                raise ValueError("Go2-W contact-height metadata requires equal wheel radii")
-            self.cfg.asset.contact_height = radii[0]
+    def _init_stand_resets(self):
+        cfg = self.cfg.init_state.stand_reset
+        self.reset_kind = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
+        self.hip_indices = [self.joint_names.index(side + '_hip_joint') for side in ('FL', 'FR', 'RL', 'RR')]
+        self.reset_templates = torch.tensor([
+            [row[name] if i in self.leg_action_indices else 0. for i, name in enumerate(self.joint_names)]
+            for row in cfg['templates_rad'].values()], device=self.device)
+        self.reset_probabilities = torch.tensor(cfg['probabilities'], device=self.device)
+        if self.cfg.config_version >= 6:
+            self.hip_outward_sign = self.reset_templates.new_tensor([1., -1., 1., -1.])
+            self.hip_outward_low = self.reset_templates.new_tensor([.02, .02, .09, .09])
+            self.hip_outward_high = self.reset_templates.new_tensor([.08, .08, .18, .18])
 
-    def _update_ground_contacts(self, contacts):
-        from robot_gym.utils.diagnostics import summed_normal_force
+    # Policy step and contact state
 
-        # This getter is already filtered to the ground. Count named links, not points.
-        links = torch.cat((contacts['link_a'], contacts['link_b']), dim=1)
-        valid = torch.cat((contacts['valid_mask'], contacts['valid_mask']), dim=1)
-        valid &= (links >= self.robot.link_start) & (links < self.robot.link_end)
-        valid &= ~torch.isin(links, self.foot_link_indices)
-        load = contacts["normal_load"].repeat(1, 2)
-        valid &= load > self.cfg.rewards.contact_force_threshold
-        self.nonfoot_ground_link_count = unique_contact_count(links, valid)
-
-        self.wheel_normal_force[:] = summed_normal_force(
-            contacts, self.foot_link_indices
-        )
-        self.loaded_wheels[:] = (
-            self.wheel_normal_force > self.cfg.rewards.contact_force_threshold
-        )
-        if hasattr(self, 'wheel_contact_lateral_speed'):
-            self.wheel_ground_contacts = contacts
-
-    def _update_robot_state(self):
-        super()._update_robot_state()
+    def _update_robot_state(self, *, refresh_contacts=True):
+        super()._update_robot_state(refresh_contacts=refresh_contacts)
         sensor, velocity = rigid_sensor_state(self.base_pos, self.base_quat, self.base_lin_vel,
                                          self.base_ang_vel, self.sensor_offsets)
         normal_velocity = ((velocity * self.terrain_surface(sensor[..., :2])[1]).sum(dim=-1)
@@ -690,7 +473,7 @@ class Go2WEnv(LeggedRobot):
             wheel_quat, self.foot_lin_vel, wheel_ang, self.wheel_geometry,
         )
         from robot_gym.utils.diagnostics import rotate_wxyz
-        if hasattr(self, 'wheel_contact_lateral_speed'):
+        if refresh_contacts and hasattr(self, 'wheel_contact_lateral_speed'):
             from robot_gym.utils.diagnostics import contact_lateral_speed
             self.wheel_contact_lateral_speed[:] = contact_lateral_speed(
                 self.wheel_ground_contacts, self.foot_link_indices, self.foot_pos, self.foot_lin_vel,
@@ -706,6 +489,278 @@ class Go2WEnv(LeggedRobot):
                 self.foot_pos, self.foot_lin_vel, self.base_pos, self.base_quat,
                 self.base_lin_vel, self.base_ang_vel,
             )
+
+    def _update_ground_contacts(self, contacts):
+        from robot_gym.utils.diagnostics import summed_normal_force
+
+        if getattr(self.cfg, "physics_state_version", 1) >= 2:
+            self.nonfoot_ground_link_count = self.nonfoot_contact_count
+            self.wheel_normal_force[:] = self.foot_normal_force
+            self.loaded_wheels[:] = self.foot_normal_force > self.cfg.rewards.contact_force_threshold
+            if hasattr(self, 'wheel_contact_lateral_speed'):
+                self.wheel_ground_contacts = contacts
+            return
+
+        # This getter is already filtered to the ground. Count named links, not points.
+        links = torch.cat((contacts['link_a'], contacts['link_b']), dim=1)
+        valid = torch.cat((contacts['valid_mask'], contacts['valid_mask']), dim=1)
+        valid &= (links >= self.robot.link_start) & (links < self.robot.link_end)
+        valid &= ~torch.isin(links, self.foot_link_indices)
+        load = contacts["normal_load"].repeat(1, 2)
+        valid &= load > self.cfg.rewards.contact_force_threshold
+        self.nonfoot_ground_link_count = unique_contact_count(links, valid)
+
+        self.wheel_normal_force[:] = summed_normal_force(
+            contacts, self.foot_link_indices
+        )
+        self.loaded_wheels[:] = (
+            self.wheel_normal_force > self.cfg.rewards.contact_force_threshold
+        )
+        if hasattr(self, 'wheel_contact_lateral_speed'):
+            self.wheel_ground_contacts = contacts
+
+    def _compute_fallen_mask(self):
+        return super()._compute_fallen_mask() | self.base_contact
+
+    def update_task_state(self):
+        self.straight_reference.advance(self.base_pos, self.base_quat, self.dt)
+        if hasattr(self, 'recovering'):
+            self._update_recovery()
+            # Descriptive window only: pushed wheels and spontaneous catches share the same objective.
+            if self.cfg.env.capture_transitions or getattr(self, 'training_diagnostics', None) is not None:
+                pushed = self.active_push_force.ne(0).any(dim=(1, 2)) | self.active_push_torque.ne(0).any(dim=(1, 2))
+                self.disturbance_ticks_left = torch.where(pushed, math.ceil(1. / self.dt),
+                                                         (self.disturbance_ticks_left - 1).clamp_min(0))
+                self.catch_outside_disturbance = self.balance_catch & (self.disturbance_ticks_left == 0)
+            hip_load = self.torques[:, self.hip_indices].abs()
+            self.hip_load_samples.add_(1)
+            self.hip_squared_load.add_(hip_load.square())
+            torch.maximum(self.hip_peak_load, hip_load, out=self.hip_peak_load)
+            self.hip_loaded_ticks.add_(hip_load > self.cfg.rewards.recovery['hip_load_threshold_nm'])
+        diagnostics = getattr(self, 'training_diagnostics', None)
+        if diagnostics is not None:
+            for key, value in self.straight_reference.diagnostics().items():
+                diagnostics.add(key, value)
+        from .phase import targets
+        c = self.cfg.phase_guidance
+        self.desired_swing, self.desired_clearance = targets(
+            self.phase, self.commands, self.phase_offsets, c["stance_fraction"], c["apex_m"])
+        contacts = self.robot.get_contacts(exclude_self_contact=False, is_padded=True)
+        self.undesired_self_pair_count = undesired_self_contacts(
+            contacts, self.robot.link_start, self.self_contact_pairs,
+            self.cfg.rewards.contact_force_threshold)
+
+    def _update_recovery(self):
+        c = self.cfg.rewards.recovery
+        stand = self._stand_mask().bool()
+        hip_error = (self.dof_pos[:, self.hip_indices] - self.default_dof_pos[:, self.hip_indices]).abs().amax(1)
+        self.hip_error_ticks = (self.hip_error_ticks + 1) * (stand & (hip_error > c['hip_enter_rad']))
+        self.hip_settle_ticks = (self.hip_settle_ticks + 1) * (hip_error < c['hip_exit_rad'])
+        settle = math.ceil(c['settle_s'] / self.dt)
+        self.posture_correction |= self.hip_error_ticks >= math.ceil(c['hip_persistence_s'] / self.dt)
+        self.posture_correction &= stand & (self.hip_settle_ticks < settle)
+
+        # Gravity remains body-referenced. A static 4-degree slope is inside the exit band.
+        tilt = self.projected_gravity[:, :2].norm(dim=1)
+        rate = self.base_ang_vel[:, :2].norm(dim=1)
+        quiet = (tilt < math.sin(c['tilt_exit_rad'])) & (rate < c['rate_exit_rad_s'])
+        self.catch_settle_ticks = (self.catch_settle_ticks + 1) * quiet
+        trigger = (tilt > math.sin(c['tilt_enter_rad'])) | (rate > c['rate_enter_rad_s'])
+        new_catch = trigger & ~self.balance_catch
+        self.balance_catch |= trigger
+        self.balance_catch &= self.catch_settle_ticks < settle
+        was_recovering = self.recovering
+        self.recovering = self.posture_correction | self.balance_catch
+        self.recovery_ticks = (self.recovery_ticks + 1) * self.recovering
+        self.recovery_relief = self.recovering.float()
+        if 'relief_period_s' in c:
+            if 'moving_catch_cost' in c:
+                # Rapid recurrences share a budget. A full quiet period re-arms a new catch,
+                # independently of simulated pushes, command direction and terrain.
+                rearmed = self.catch_settle_ticks >= math.ceil(c['relief_period_s'] / self.dt)
+                self.relief_ticks = torch.where(new_catch & self.catch_armed, 1,
+                                                self.relief_ticks + self.recovering.long())
+                self.relief_ticks.masked_fill_(rearmed & ~self.recovering, 0)
+                self.catch_armed = (self.catch_armed & ~new_catch) | rearmed
+            else:
+                self.relief_ticks = torch.where(new_catch, 1, self.relief_ticks + 1) * self.recovering
+            elapsed = self.relief_ticks * self.dt / c['relief_period_s']
+            self.recovery_relief *= (2. - elapsed).clamp(0., 1.)
+        if self.command_resampling_enabled and getattr(self, '_fixed_command', None) is None:
+            # Give an ongoing zero-command correction up to 3 s, then observe the settled stop.
+            extend = stand & self.recovering & (self.recovery_ticks <= math.ceil(3. / self.dt))
+            self.command_steps_left = torch.where(extend, self.command_steps_left.clamp_min(2), self.command_steps_left)
+            settled = stand & was_recovering & ~self.recovering
+            self.command_steps_left = torch.where(settled, self.command_steps_left.clamp_min(math.ceil(1. / self.dt)),
+                                                  self.command_steps_left)
+
+    def capture_task_state(self):
+        state = self.straight_reference.diagnostics()
+        if hasattr(self, 'terrain_kind'):
+            state['terrain_kind'] = self.terrain_kind.clone()
+        if hasattr(self, 'wheel_contact_lateral_speed'):
+            state['wheel_contact_lateral_speed'] = self.wheel_contact_lateral_speed.clone()
+        if hasattr(self, 'recovering'):
+            for name in ('reset_kind', 'posture_correction', 'balance_catch', 'recovering', 'catch_outside_disturbance'):
+                state[name] = getattr(self, name).clone()
+        if hasattr(self, 'push_event_duration_steps'):
+            for name in ('push_event_tier', 'push_event_duration_steps', 'push_event_impulse_ns'):
+                state[name] = getattr(self, name).clone()
+        if hasattr(self, 'command_sampling_tier'):
+            state['command_sampling_tier'] = self.command_sampling_tier.clone()
+        state.update(undesired_self_pair_count=self.undesired_self_pair_count.clone(),
+                     nonfoot_ground_link_count=self.nonfoot_ground_link_count.clone())
+        state.update(phase=self.phase.clone(), desired_clearance=self.desired_clearance.clone(),
+                     desired_swing=self.desired_swing.clone(), wheel_thigh_dx=self.wheel_thigh_dx.clone())
+        if self.cfg.env.capture_precision:
+            state["wheel_center_body"] = self.wheel_center_body.clone()
+        if getattr(self.cfg.env, "capture_closed_loop", False):
+            # Preserve the issued/delayed action and cached loads before reset clears them.
+            state["applied_actions"] = self.applied_actions.clone()
+            state["wheel_normal_force"] = self.wheel_normal_force.clone()
+            state["loaded_wheels"] = self.loaded_wheels.clone()
+        if getattr(self.cfg.env, "capture_precision", False):
+            for name in ("wheel_clearance", "wheel_link_quat", "wheel_reposition_velocity_body", "wheel_center_lateral_speed"):
+                state[name] = getattr(self, name).clone()
+        return state
+
+    def _post_physics_step_callback(self):
+        super()._post_physics_step_callback()
+        # Reward/capture used the phase observed by the action just integrated.
+        # Only now advance to the next boundary. Getters never advance phase.
+        self.phase.add_(self.dt / self.cfg.phase_guidance["period_s"]).remainder_(1.)
+
+    # Episode reset
+
+    def reset(self):
+        if not getattr(self.cfg.init_state, 'stand_reset', None):
+            return super().reset()
+        # First inference at handover sees measured q, zero issued action and phase zero.
+        self.reset_idx(self.all_env_ids)
+        self.reset_buf.zero_()
+        self.time_out_buf.zero_()
+        self._update_robot_state()
+        self.compute_observations()
+        return self.get_observations(), self.extras
+
+    def reset_idx(self, env_ids):
+        if len(env_ids) == 0:
+            return
+        env_ids = torch.as_tensor(env_ids, dtype=torch.long, device=self.device)
+        if getattr(self, 'quiet_sensors', None) is not None and self.add_noise:
+            self.quiet_sensors.reset(env_ids, self.common_step_counter)
+        if hasattr(self, 'recovering'):
+            # A new episode has no preceding motion command to release.
+            self.commands[env_ids] = 0.
+            ticks = self.hip_load_samples[env_ids, None].clamp_min(1)
+            rms = (self.hip_squared_load[env_ids] / ticks).sqrt().mean(0)
+            peak = self.hip_peak_load[env_ids].amax(0)
+            duration = self.hip_loaded_ticks[env_ids].float().mean(0) * self.dt
+        super().reset_idx(env_ids)
+        if hasattr(self, 'recovering'):
+            for col, joint in enumerate(self.hip_indices):
+                leg = self.joint_names[joint].split('_')[0]
+                self.extras['episode'][f'{leg}_hip_rms_Nm'] = rms[col]
+                self.extras['episode'][f'{leg}_hip_peak_Nm'] = peak[col]
+                self.extras['episode'][f'{leg}_hip_above_threshold_s'] = duration[col]
+            self.hip_squared_load[env_ids] = 0.
+            self.hip_peak_load[env_ids] = 0.
+            self.hip_loaded_ticks[env_ids] = 0
+            self.hip_load_samples[env_ids] = 0
+            for timer in (self.hip_error_ticks, self.hip_settle_ticks, self.catch_settle_ticks,
+                          self.recovery_ticks, self.relief_ticks, self.posture_correction, self.balance_catch,
+                          self.recovering, self.recovery_relief):
+                timer[env_ids] = 0
+            self.catch_armed[env_ids] = True
+            self.catch_outside_disturbance[env_ids] = False
+            self.disturbance_ticks_left[env_ids] = (self.reset_kind[env_ids] != 0).long() * math.ceil(1. / self.dt)
+            if self.command_resampling_enabled and getattr(self, '_fixed_command', None) is None:
+                post_stand = env_ids[self.reset_kind[env_ids] != 0]
+                self._hold_standing(post_stand, self.cfg.commands.long_stand_duration_range)
+        # Shared reset has changed simulator pose, but cached base buffers still
+        # describe the terminal state. Latch only these environments at their
+        # actual new pose, after the terminal reward/capture has completed.
+        self.straight_reference.set_command(
+            self.commands, self.robot.get_pos(), self.robot.get_quat(), env_ids, reset=True)
+        self.phase[env_ids] = (torch.rand(len(env_ids), device=self.device)
+                              if self.cfg.phase_guidance["randomize_reset"] else 0.)
+        # Installed Genesis 1.4.1 Scene.reset restores state, retaining DOF info
+        # (including build-time armature samples) and link mass/COM/inertia.
+        self.wheel_clearance[env_ids] = 0
+        self.wheel_normal_force[env_ids] = 0
+        self.loaded_wheels[env_ids] = False
+        self.wheel_center_lateral_speed[env_ids] = 0
+        if hasattr(self, 'wheel_contact_lateral_speed'):
+            self.wheel_contact_lateral_speed[env_ids] = 0
+
+    def _sample_reset_positions(self, env_ids):
+        if not hasattr(self, 'reset_templates'):
+            return super()._sample_reset_positions(env_ids)
+        cfg = self.cfg.init_state.stand_reset
+        n = len(env_ids)
+        override = getattr(self, 'reset_kind_override', None)
+        kind = (torch.multinomial(self.reset_probabilities, n, replacement=True) if override is None
+                else override[env_ids])
+        self.reset_kind[env_ids] = kind
+        source = torch.randint(len(self.reset_templates), (n,), device=self.device)
+        residual = self.reset_templates[source]
+        # Preserve the measured four-leg stance and both side signs on each axle.
+        scale = torch.empty(n, 2, device=self.device).uniform_(*cfg['hip_axle_scale'])
+        residual[:, self.hip_indices] *= scale.repeat_interleave(2, dim=1)
+        residual *= (kind != 0)[:, None]
+        amplitude = self.cfg.init_state.joint_position_noise
+        if self.cfg.config_version >= 5 and amplitude:
+            legs = self.leg_action_indices
+            residual[:, legs] += torch.empty(n, len(legs), device=self.device).uniform_(-amplitude, amplitude)
+        hips = residual[:, self.hip_indices]
+        if self.cfg.config_version >= 6 and amplitude:
+            # Keep the measured outward stance even at the ends of the jitter interval.
+            outward = (hips * self.hip_outward_sign).clamp(min=self.hip_outward_low, max=self.hip_outward_high)
+            hips = torch.where((kind != 0)[:, None], self.hip_outward_sign * outward, hips)
+        side = torch.randint(4, (n, 1), device=self.device)
+        challenge = torch.empty(n, 1, device=self.device).uniform_(*cfg['challenge_hip_rad'])
+        selected = hips.gather(1, side)
+        hips.scatter_(1, side, torch.where(kind[:, None] == 2, challenge * selected.sign(), selected))
+        residual[:, self.hip_indices] = hips
+        # Matched material comparisons request identical starts for named screen rows.
+        pairs = getattr(self, 'reset_pairs', None)
+        if pairs and len(env_ids) == self.num_envs and torch.equal(env_ids, self.all_env_ids):
+            source, target = zip(*pairs)
+            residual[list(target)] = residual[list(source)]
+            self.reset_kind[list(target)] = self.reset_kind[list(source)]
+        return self.default_dof_pos + residual
+
+    def _reset_root_states(self, env_ids):
+        super()._reset_root_states(env_ids)
+        if not (getattr(self.cfg.init_state, 'stand_reset', None) or self.height_samples is not None):
+            return
+        from robot_gym.utils.diagnostics import cylinder_clearance
+        # Genesis setters refresh forward kinematics without integrating any environment.
+        feet = self.robot.get_links_pos(self.foot_link_indices_local, envs_idx=env_ids)
+        quat = self.robot.get_links_quat(self.foot_link_indices_local, envs_idx=env_ids)
+        gaps = cylinder_clearance(feet, quat, *self.wheel_geometry,
+                                  surface=self.terrain_surface, vertical=True)
+        pos = self.robot.get_pos(envs_idx=env_ids)
+        clearance = self.cfg.init_state.pos[2] - self.cfg.rewards.base_height_target
+        pos[:, 2] += clearance - gaps.amin(dim=1)
+        self.robot.set_pos(pos, envs_idx=env_ids, zero_velocity=False)
+
+    def _refresh_after_reset(self, env_ids):
+        # Genesis clears only these rows' manifolds. Preserve custom contact hooks
+        # and historical replay, and query normally for instrumented measurements.
+        if (type(self) is not Go2WEnv or getattr(self.cfg, "physics_state_version", 1) < 2
+                or getattr(self, "physics_diagnostics", None) is not None):
+            return super()._refresh_after_reset(env_ids)
+        self.foot_contacts[env_ids] = False
+        self.foot_normal_force[env_ids] = 0.
+        self.base_contact[env_ids] = False
+        self.nonfoot_contact_count[env_ids] = 0.
+        if hasattr(self, "wheel_ground_contacts"):
+            self.wheel_ground_contacts["valid_mask"][env_ids] = False
+            self.wheel_ground_contacts["normal_load"][env_ids] = 0.
+        self._update_robot_state(refresh_contacts=False)
+
+    # Commands, actuators and disturbances
 
     def _reset_command_timer(self, env_ids):
         n = len(env_ids)
@@ -723,49 +778,6 @@ class Go2WEnv(LeggedRobot):
             torch.rand(n, device=self.device) < cfg.sustained_command_probability
         )
         self.command_steps_left[env_ids] = torch.where(use_sustained, sustained, short)
-
-    def _sample_pushes(self):
-        mixture = self.cfg.domain_rand.push_force_mixture
-        self.next_push_steps -= 1
-        ids = (self.next_push_steps <= 0).nonzero().flatten()
-        if not len(ids):
-            return
-        dr = self.cfg.domain_rand
-        force, tier = horizontal_push_force(torch.rand((len(ids), 3), device=self.device), mixture)
-        self.push_force[ids, 0] = force
-        self.push_torque[ids] = 0.
-        height_range = getattr(dr, 'push_height_range_m', None)
-        if height_range:
-            low, high = height_range
-            height = low + (high - low) * torch.rand(len(ids), device=self.device)
-            height *= torch.rand(len(ids), device=self.device) < 0.5
-            self.push_torque[ids, 0] = push_moment(force, height)
-            if self.command_resampling_enabled:
-                standing = ids[(self.commands[ids] == 0).all(dim=1)]
-                self._hold_standing(standing, self.cfg.commands.long_stand_duration_range)
-        duration = self._sample_interval_steps(dr.push_duration_range_s, len(ids), self.cfg.sim.dt)
-        self.push_steps_left[ids] = duration
-        self.next_push_steps[ids] = self._sample_interval_steps(dr.push_interval_range_s, len(ids), self.dt)
-        self.push_event_tier[ids] = tier
-        self.push_event_duration_steps[ids] = duration
-        impulse = force.norm(dim=1) * duration * self.cfg.sim.dt
-        self.push_event_impulse_ns[ids] = impulse
-        diagnostics = getattr(self, 'training_diagnostics', None)
-        if diagnostics is not None:
-            # Event-weighted records, once per draw; never once per reapplication.
-            diagnostics.add('push_event_tier_fraction', torch.nn.functional.one_hot(tier, 3))
-            diagnostics.add('push_event_duration_physics_ticks', duration)
-            diagnostics.add('push_event_impulse_ns', impulse)
-        # The inherited physics-step loop reapplies this fixed wrench at link COM.
-
-    def _hold_standing(self, ids, duration_range):
-        """Allow time to settle on takeover and after a push during a sampled stand."""
-        self.commands[ids] = 0.
-        duration = self._sample_interval_steps(duration_range, len(ids), self.dt)
-        self.command_steps_left[ids] = torch.maximum(self.command_steps_left[ids], duration)
-        self.command_sampling_tier[ids] = 0
-        if hasattr(self, 'diagnostic_command_families'):
-            self.diagnostic_command_families[ids] = 0
 
     def _resample_commands(self, env_ids):
         if self._apply_fixed_command(env_ids):
@@ -828,12 +840,14 @@ class Go2WEnv(LeggedRobot):
             self.command_hold_kind[selected] = kind
         self.straight_reference.set_command(self.commands, self.base_pos, self.base_quat, env_ids)
 
-    def _apply_fixed_command(self, env_ids=None):
-        applied = super()._apply_fixed_command(env_ids)
-        if applied:
-            ids = self.all_env_ids if env_ids is None else env_ids
-            self.straight_reference.set_command(self.commands, self.base_pos, self.base_quat, ids)
-        return applied
+    def _hold_standing(self, ids, duration_range):
+        """Allow time to settle on takeover and after a push during a sampled stand."""
+        self.commands[ids] = 0.
+        duration = self._sample_interval_steps(duration_range, len(ids), self.dt)
+        self.command_steps_left[ids] = torch.maximum(self.command_steps_left[ids], duration)
+        self.command_sampling_tier[ids] = 0
+        if hasattr(self, 'diagnostic_command_families'):
+            self.diagnostic_command_families[ids] = 0
 
     def set_commands(self, commands):
         """Diagnostic command batches; use the same boundary latch as sampling.
@@ -850,9 +864,75 @@ class Go2WEnv(LeggedRobot):
             # Unpinning changes the critic's remaining-time convention, not the anchor.
             self.compute_observations()
 
-    def _step_demand(self):
-        from .phase import demand
-        return demand(self.commands)
+    def _apply_fixed_command(self, env_ids=None):
+        applied = super()._apply_fixed_command(env_ids)
+        if applied:
+            ids = self.all_env_ids if env_ids is None else env_ids
+            self.straight_reference.set_command(self.commands, self.base_pos, self.base_quat, ids)
+        return applied
+
+    def _sample_pushes(self):
+        mixture = self.cfg.domain_rand.push_force_mixture
+        self.next_push_steps -= 1
+        ids = (self.next_push_steps <= 0).nonzero().flatten()
+        if not len(ids):
+            return
+        dr = self.cfg.domain_rand
+        force, tier = horizontal_push_force(torch.rand((len(ids), 3), device=self.device), mixture)
+        self.push_force[ids, 0] = force
+        self.push_torque[ids] = 0.
+        height_range = getattr(dr, 'push_height_range_m', None)
+        if height_range:
+            low, high = height_range
+            height = low + (high - low) * torch.rand(len(ids), device=self.device)
+            height *= torch.rand(len(ids), device=self.device) < 0.5
+            self.push_torque[ids, 0] = push_moment(force, height)
+            if self.command_resampling_enabled:
+                standing = ids[(self.commands[ids] == 0).all(dim=1)]
+                self._hold_standing(standing, self.cfg.commands.long_stand_duration_range)
+        duration = self._sample_interval_steps(dr.push_duration_range_s, len(ids), self.cfg.sim.dt)
+        self.push_steps_left[ids] = duration
+        self.next_push_steps[ids] = self._sample_interval_steps(dr.push_interval_range_s, len(ids), self.dt)
+        self.push_event_tier[ids] = tier
+        self.push_event_duration_steps[ids] = duration
+        impulse = force.norm(dim=1) * duration * self.cfg.sim.dt
+        self.push_event_impulse_ns[ids] = impulse
+        diagnostics = getattr(self, 'training_diagnostics', None)
+        if diagnostics is not None:
+            # Event-weighted records, once per draw; never once per reapplication.
+            diagnostics.add('push_event_tier_fraction', torch.nn.functional.one_hot(tier, 3))
+            diagnostics.add('push_event_duration_physics_ticks', duration)
+            diagnostics.add('push_event_impulse_ns', impulse)
+
+    # Observations
+
+    def velocity_estimator_spec(self):
+        """Wheel angles stay excluded; all wheel speeds and issued actions remain."""
+        legs, joints = len(self.leg_action_indices), self.num_actions
+        blocks = [("body_gyro", 3, "rad/s", self.obs_scales.ang_vel),
+                  ("projected_gravity", 3, "unit vector", 1.),
+                  ("command", 3, "m/s, m/s, rad/s", self.commands_scale.tolist()),
+                  ("leg_position_offset", legs, "rad", self.obs_scales.dof_pos),
+                  ("joint_velocity", joints, "rad/s", self.obs_scales.dof_vel),
+                  ("previous_issued_clipped_action", joints, "dimensionless", 1.),
+                  ("demand_phase", 2, "dimensionless", 1.)]
+        from robot_gym.utils.velocity_estimator import feature_spec
+        return feature_spec(self, blocks, {"command", "previous_issued_clipped_action", "demand_phase"})
+
+    def _get_noise_scale_vec(self, cfg):
+        self.add_noise = cfg.noise.add_noise
+        n = cfg.noise.noise_scales
+        scale = torch.zeros(self.num_obs, device=self.device)
+        if cfg.config_version < 6:
+            scale[:3] = n.lin_vel * self.obs_scales.lin_vel
+            scale[3:6] = n.ang_vel * self.obs_scales.ang_vel
+            scale[6:9] = n.gravity
+        scale[12:24] = n.dof_pos * self.obs_scales.dof_pos
+        scale[24:40] = n.dof_vel * self.obs_scales.dof_vel
+        scale[24 + torch.tensor(self.wheel_action_indices, device=self.device)] = (
+            n.wheel_vel * self.obs_scales.dof_vel
+        )
+        return scale * cfg.noise.noise_level
 
     def measured_observations(self, clean):
         sensors = getattr(self, 'quiet_sensors', None)
@@ -866,7 +946,7 @@ class Go2WEnv(LeggedRobot):
         if history is None:
             return sample
         self.velocity_target = self.base_lin_vel.clone()
-        return history.observe(sample, torch.zeros_like(self.noise_scale_vec), self.common_step_counter)
+        return history.observe(sample, None, self.common_step_counter)
 
     def compute_observations(self):
         # Truth remains available for supervision, critic and rewards. Substitution
@@ -895,22 +975,27 @@ class Go2WEnv(LeggedRobot):
             self.obs_buf += (
                 2 * torch.rand_like(self.obs_buf) - 1
             ) * self.noise_scale_vec
-        self.privileged_obs_buf = torch.cat((clean if measured is not None else self.obs_buf, self.straight_reference.critic_features(
-            self.command_steps_left, self.command_resampling_enabled, self.dt)), dim=-1)
+        relative = self.straight_reference.critic_features(self.command_steps_left, self.command_resampling_enabled, self.dt)
+        fields = [clean if measured is not None else self.obs_buf, relative]
+        if self.cfg.config_version >= 6:
+            fields.append(self._recovery_critic_features())
+        self.privileged_obs_buf = torch.cat(fields, dim=-1)
 
-    def _get_noise_scale_vec(self, cfg):
-        self.add_noise = cfg.noise.add_noise
-        n = cfg.noise.noise_scales
-        scale = torch.zeros(self.num_obs, device=self.device)
-        scale[:3] = n.lin_vel * self.obs_scales.lin_vel
-        scale[3:6] = n.ang_vel * self.obs_scales.ang_vel
-        scale[6:9] = n.gravity
-        scale[12:24] = n.dof_pos * self.obs_scales.dof_pos
-        scale[24:40] = n.dof_vel * self.obs_scales.dof_vel
-        scale[24 + torch.tensor(self.wheel_action_indices, device=self.device)] = (
-            n.wheel_vel * self.obs_scales.dof_vel
-        )
-        return scale * cfg.noise.noise_level
+    def _recovery_critic_features(self):
+        """Bounded, sagittally invariant state of the recovery objective and command hold."""
+        c = self.cfg.rewards.recovery
+        return torch.stack((self.posture_correction, self.balance_catch, self.recovery_relief,
+            self.hip_error_ticks * (self.dt / c['hip_persistence_s']),
+            self.hip_settle_ticks * (self.dt / c['settle_s']),
+            self.catch_settle_ticks * (self.dt / c['relief_period_s']),
+            self.recovery_ticks * (self.dt / 3.),
+            self.relief_ticks * (self.dt / (2 * c['relief_period_s'])), self.catch_armed), dim=-1).clamp_(0., 1.)
+
+    # Rewards
+
+    def _step_demand(self):
+        from .phase import demand
+        return demand(self.commands)
 
     def _tracking_axis(self, axis):
         from .phase import broad_precision_tracking
@@ -919,51 +1004,10 @@ class Go2WEnv(LeggedRobot):
         return broad_precision_tracking(self.commands[:, axis] - actual, c['broad_scales'][axis],
                                         c['precision_scales'][axis], c['beta'][axis], c['precision_kernel'])
 
-    def _compute_fallen_mask(self):
-        return super()._compute_fallen_mask() | self.base_contact
-
-    def _update_recovery(self):
-        c = self.cfg.rewards.recovery
-        stand = self._stand_mask().bool()
-        hip_error = (self.dof_pos[:, self.hip_indices] - self.default_dof_pos[:, self.hip_indices]).abs().amax(1)
-        self.hip_error_ticks = (self.hip_error_ticks + 1) * (stand & (hip_error > c['hip_enter_rad']))
-        self.hip_settle_ticks = (self.hip_settle_ticks + 1) * (hip_error < c['hip_exit_rad'])
-        settle = math.ceil(c['settle_s'] / self.dt)
-        self.posture_correction |= self.hip_error_ticks >= math.ceil(c['hip_persistence_s'] / self.dt)
-        self.posture_correction &= stand & (self.hip_settle_ticks < settle)
-
-        # Gravity remains body-referenced. A static 4-degree slope is inside the exit band.
-        tilt = self.projected_gravity[:, :2].norm(dim=1)
-        rate = self.base_ang_vel[:, :2].norm(dim=1)
-        quiet = (tilt < math.sin(c['tilt_exit_rad'])) & (rate < c['rate_exit_rad_s'])
-        self.catch_settle_ticks = (self.catch_settle_ticks + 1) * quiet
-        trigger = (tilt > math.sin(c['tilt_enter_rad'])) | (rate > c['rate_enter_rad_s'])
-        new_catch = trigger & ~self.balance_catch
-        self.balance_catch |= trigger
-        self.balance_catch &= self.catch_settle_ticks < settle
-        was_recovering = self.recovering
-        self.recovering = self.posture_correction | self.balance_catch
-        self.recovery_ticks = (self.recovery_ticks + 1) * self.recovering
-        self.recovery_relief = self.recovering.float()
-        if 'relief_period_s' in c:
-            # A fresh catch may reopen relief without restarting the command hold.
-            self.relief_ticks = torch.where(new_catch, 1, self.relief_ticks + 1) * self.recovering
-            elapsed = self.relief_ticks * self.dt / c['relief_period_s']
-            self.recovery_relief *= (2. - elapsed).clamp(0., 1.)
-        if self.command_resampling_enabled and getattr(self, '_fixed_command', None) is None:
-            # Give an ongoing zero-command correction up to 3 s, then observe the settled stop.
-            extend = stand & self.recovering & (self.recovery_ticks <= math.ceil(3. / self.dt))
-            self.command_steps_left = torch.where(extend, self.command_steps_left.clamp_min(2), self.command_steps_left)
-            settled = stand & was_recovering & ~self.recovering
-            self.command_steps_left = torch.where(settled, self.command_steps_left.clamp_min(math.ceil(1. / self.dt)),
-                                                  self.command_steps_left)
-
     def _phased_cost(self, cost):
         if hasattr(self, 'recovering'):
             return cost * (1. - self.recovery_relief)
         return cost
-
-    # Reward functions
 
     def _reward_straight_cross_track(self):
         return self.straight_reference.cross_track_cost()
@@ -1017,6 +1061,8 @@ class Go2WEnv(LeggedRobot):
             cost = torch.lerp(cost, cost * self.cfg.rewards.recovery['free_joint_fraction'], self.recovery_relief)
             # Keep worst-hip error expensive throughout a stand and charge time spent recovering.
             cost = cost + .5 * self._stand_mask() * huber(worst / scale) + .25 * self.recovering
+            if 'moving_catch_cost' in self.cfg.rewards.recovery:
+                cost += self.cfg.rewards.recovery['moving_catch_cost'] * self.balance_catch * self._step_demand()
         return cost
 
     def _reward_wheel_rate_zero(self):
@@ -1043,7 +1089,8 @@ class Go2WEnv(LeggedRobot):
 
     def _reward_insufficient_support(self):
         required = 2 - self.recovery_relief if hasattr(self, 'recovering') else 2
-        return torch.relu(required - (self.wheel_normal_force > 6).sum(dim=1)).square()
+        support = self.loaded_wheels if getattr(self.cfg, "physics_state_version", 1) >= 2 else self.wheel_normal_force > 6
+        return torch.relu(required - support.sum(dim=1)).square()
 
     def _reward_normalized_effort(self):
         # Clipped instantaneous P/V control effort; an effort surrogate, not measured mechanical energy.

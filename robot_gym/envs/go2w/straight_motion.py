@@ -11,6 +11,13 @@ CRITIC_REFERENCE_FIELDS = (
     "activation", "reference_age_over_time_scale", "command_remaining_over_time_scale",
 )
 
+# All recovery state is invariant under sagittal reflection.
+CRITIC_RECOVERY_FIELDS = (
+    "posture_correction", "balance_catch", "recovery_relief", "hip_entry_progress",
+    "hip_exit_progress", "balance_quiet_progress", "recovery_hold_progress",
+    "relief_budget_used", "catch_rearmed",
+)
+
 
 def projected_heading(quaternion):
     """Heading of the horizontal projection of body +x, using wxyz rotation."""

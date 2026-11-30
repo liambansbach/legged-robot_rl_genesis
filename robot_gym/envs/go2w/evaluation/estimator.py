@@ -11,7 +11,7 @@ import numpy as np
 import torch
 import genesis as gs
 
-from robot_gym.utils.diagnostics import write_json, sha256
+from robot_gym.utils.diagnostics import heading_wxyz, write_json, sha256
 from robot_gym.utils.helpers import set_seed
 from robot_gym.utils.replay import configure_nominal
 from robot_gym.utils.task_registry import task_registry
@@ -33,7 +33,7 @@ def lag_samples(estimated, truth, max_lag=10):
             result.append(None)
             continue
         scores = [np.corrcoef(a[k:] if k else a, b[:-k] if k else b)[0, 1]
-                  for k in range(max_lag + 1)]
+                  for k in range(min(max_lag + 1, len(a) - 1))]
         result.append(int(np.nanargmax(scores)))
     return result
 
@@ -48,9 +48,13 @@ def stop_metrics(data, j, first, last, dt):
     tail_xy = data['velocity'][tail, j, :2]
     # The legacy buffer uses Genesis's intrinsic XYZ angles (rpy=False).
     # World heading is the projected body +X axis, not its third Euler angle.
-    roll, pitch, yaw_angle = data['rpy'][max(0, first-1):last, j].T
-    heading = np.unwrap(np.arctan2(np.cos(roll)*np.sin(yaw_angle) + np.sin(roll)*np.sin(pitch)*np.cos(yaw_angle),
-                                   np.cos(pitch)*np.cos(yaw_angle)))
+    window = slice(max(0, first-1), last)
+    if 'heading' in data:
+        heading = np.unwrap(data['heading'][window, j])
+    else:
+        roll, pitch, yaw_angle = data['rpy'][window, j].T
+        heading = np.unwrap(np.arctan2(np.cos(roll)*np.sin(yaw_angle) + np.sin(roll)*np.sin(pitch)*np.cos(yaw_angle),
+                                       np.cos(pitch)*np.cos(yaw_angle)))
     position = data['position'][max(0, first-1):last, j, :2]
     inside = (np.linalg.norm(xy, axis=1) <= .02) & (abs(yaw) <= .03)
     outside = np.flatnonzero(~inside)
@@ -93,7 +97,7 @@ def metrics(data, dt, stop_windows=None):
             final_stop_planar_speed_rms_m_s=[v.get('final_planar_speed_rms_m_s') for v in windows.values()],
             stop_windows=windows,
             cross_axis_rms=np.sqrt(np.mean(np.where(data['commands'][valid, j] == 0, actual[valid, j], 0.)**2, axis=0)).tolist(),
-            max_tilt_rad=float(np.linalg.norm(data['rpy'][valid, j, :2], axis=1).max()),
+            max_tilt_rad=float(np.arccos(np.clip(np.cos(data['rpy'][valid, j, :2]).prod(axis=1), -1, 1)).max()),
             min_height_m=float(data.get('base_clearance', data['position'][..., 2])[valid, j].min()),
             saturation_fraction=float((abs(data['actions'][valid, j]) >= 1.-1e-6).mean()),
             falls=int(data['fallen'][valid, j].sum()),
@@ -106,9 +110,9 @@ def metrics(data, dt, stop_windows=None):
             wheel_slew = np.diff(data['wheel_target'][:, j], axis=0)[pairs] / dt
             result[-1].update(
                 zero_command_wheel_speed_rms_rad_s=float(np.sqrt(np.mean(data['wheel_speed'][zero, j]**2))),
-                action_rate_rms_per_s=float(np.sqrt(np.mean(rates[pairs]**2))),
-                leg_target_slew_rms_rad_s=float(np.sqrt(np.mean(leg_slew**2))),
-                wheel_target_slew_rms_rad_s2=float(np.sqrt(np.mean(wheel_slew**2))),
+                action_rate_rms_per_s=float(np.sqrt(np.mean(rates[pairs]**2))) if pairs.any() else None,
+                leg_target_slew_rms_rad_s=float(np.sqrt(np.mean(leg_slew**2))) if pairs.any() else None,
+                wheel_target_slew_rms_rad_s2=float(np.sqrt(np.mean(wheel_slew**2))) if pairs.any() else None,
                 roll_pitch_rms_rad=np.sqrt(np.mean(data['rpy'][valid, j, :2]**2, axis=0)).tolist(),
                 roll_pitch_rate_rms_rad_s=np.sqrt(np.mean(data['angular'][valid, j, :2]**2, axis=0)).tolist(),
                 vertical_velocity_rms_m_s=float(np.sqrt(np.mean(data['velocity'][valid, j, 2]**2))))
@@ -130,6 +134,22 @@ def compare(parent, estimated):
     return dict(passed=all(all(row.values()) for row in checks), per_case=checks)
 
 
+def reset_trial(env, sensor_cfg, seed):
+    env.sensor_history = SensorHistory(env.num_envs, env.velocity_estimator_spec(), sensor_cfg, env.device)
+    if env.cfg.config_version < 6:
+        set_seed(seed)
+    env.set_fixed_command((0., 0., 0.))
+    if env.cfg.config_version >= 6:
+        # The setter can acquire a measurement at the old boundary. Seed the actual reset.
+        set_seed(seed)
+    env.reset()
+    env.compute_observations()
+    fields = [env.base_pos, env.base_quat, env.dof_pos, env.dof_vel]
+    if env.cfg.config_version >= 6:
+        fields.extend((env.obs_buf, env.sensor_history.history.flatten(1)))
+    return torch.cat(fields, dim=1)
+
+
 def evaluate_estimator(args):
     started = perf_counter()
     cfg, training, checkpoint = task_registry.resolve_replay(args)
@@ -143,13 +163,7 @@ def evaluate_estimator(args):
     out.mkdir(parents=True, exist_ok=True)
     cases = ['stand', 'forward', 'reverse', 'lateral_positive', 'lateral_negative', 'yaw_positive', 'yaw_negative', 'mixed']
     commands = [[0, 0, 0], [1., 0, 0], [-.3, 0, 0], [0, .3, 0], [0, -.3, 0], [0, 0, 1.], [0, 0, -1.], [.45, .15, -.5]]
-    three_way = bool(getattr(args, 'frozen_checkpoint', None))
-    duration, seeds, push_time = (26., [2843, 2844], 20.4) if three_way else (14., [1729, 1730], 10.4)
-    if three_way:
-        if not args.comparison_checkpoint:
-            raise ValueError("Three-way review requires --comparison_checkpoint and --frozen_checkpoint")
-        cases += ['precision_forward', 'precision_lateral_positive', 'precision_lateral_negative', 'precision_yaw']
-        commands += [[.08, 0, 0], [0, .04, 0], [0, -.04, 0], [0, 0, .15]]
+    duration, seeds, push_time = 14., [1729, 1730], 10.4
     n = len(cases)
     declaration = dict(criteria=TOLERANCES, criteria_status="proposed simulation screening tolerances",
         cases=dict(zip(cases, commands)), sequence="0-1 stand; 1-4 ramp/start/hold; 4-6 stop; 6-8 reverse half; 8-10 original half; 10-14 stop. Commands refreshed at 10 Hz.",
@@ -157,15 +171,14 @@ def evaluate_estimator(args):
         conditions=['nominal', 'saved observation noise + 20 ms sensor delay + 40 ms sample holding + 30 N stop push'],
         checkpoint=str(checkpoint), checkpoint_sha256=sha256(checkpoint),
         source_config=args.resolved_config_path, source_config_sha256=sha256(args.resolved_config_path))
-    declaration.update(panel='three_way_review' if three_way else 'pilot',
+    declaration.update(panel='pilot',
         stop_definitions='component RMS = sqrt(mean(v_xy**2)); planar-speed RMS = sqrt(mean(vx**2+vy**2)); final windows are last 1 s',
         settling='planar <=.02 m/s and abs(body yaw rate)<=.03 rad/s continuously to window end for >=.25 s; diagnostic only',
         noise_assumptions=('Measured quiet residual blocks, gyro session bias, encoder speed offsets and bounded moving uncertainty.'
                            if getattr(cfg.noise, 'quiet_trace', None) else 'Saved uniform sensor noise. No extra bias.'),
         push_time_s=push_time, duration_s=duration)
-    if three_way:
-        declaration['sequence'] = '0-1.4 stand; 1.4-4.6 ramp/hold; 4.6-10.6 exact zero; 10.6-13.6 reverse half; 13.6-16 original half; 16-26 exact zero. 10 Hz commands; stress push at 20.4 s.'
-        declaration['frozen_checkpoint_sha256'] = sha256(args.frozen_checkpoint)
+    if cfg.config_version >= 6:
+        declaration['truth_comparator'] = 'Clean simulator body velocity with the same measured proprioception as the estimated-input policy.'
     if args.comparison_checkpoint:
         declaration['comparison_checkpoint'] = str(Path(args.comparison_checkpoint).resolve())
         declaration['comparison_checkpoint_sha256'] = sha256(args.comparison_checkpoint)
@@ -175,7 +188,6 @@ def evaluate_estimator(args):
     cfg.env.capture_transitions = True
     cfg.env.capture_closed_loop = True
     cfg.env.play_mode = True
-    args.num_envs = n
     env, _ = task_registry.make_env(args.task, args=args, env_cfg=cfg)
     runner, _ = task_registry.make_alg_runner(env, args=args, train_cfg=training, save_config=False)
     candidate_actor = copy.deepcopy(runner.alg.actor.state_dict())
@@ -185,17 +197,9 @@ def evaluate_estimator(args):
         parent_actor = torch.load(args.comparison_checkpoint, map_location=env.device, weights_only=False)['actor_state_dict']
     elif runner.alg.stage_counts['finetune_updates']:
         raise ValueError("Fine-tuned screen requires --comparison_checkpoint for the immutable truth-driven parent")
-    frozen = torch.load(args.frozen_checkpoint, map_location=env.device, weights_only=False) if three_way else None
-    if frozen:
-        from robot_gym.utils.estimator_ppo import assert_frozen_parent
-        assert_frozen_parent(torch.load(args.comparison_checkpoint, map_location=env.device, weights_only=False), frozen)
-        if frozen['velocity_estimator']['spec'] != runner.alg.estimator_spec:
-            raise ValueError("Frozen and fine-tuned estimator feature contracts differ")
     from robot_gym.utils.export import tensor_hash
     declaration['parameter_hashes'] = dict(parent_actor=tensor_hash(parent_actor),
-        candidate_actor=tensor_hash(candidate_actor), candidate_estimator=tensor_hash(candidate_estimator),
-        frozen_actor=tensor_hash(frozen['actor_state_dict']) if frozen else None,
-        frozen_estimator=tensor_hash(frozen['velocity_estimator']['model']) if frozen else None)
+        candidate_actor=tensor_hash(candidate_actor), candidate_estimator=tensor_hash(candidate_estimator))
     write_json(out / 'screen_definition.json', declaration)
     env.command_resampling_enabled = False
     command = torch.tensor(commands, device=env.device)
@@ -216,7 +220,7 @@ def evaluate_estimator(args):
         env.reset_idx(torch.tensor([0], device=env.device))
         torch.testing.assert_close(env.sensor_history.history[1:], history[1:], rtol=0., atol=0.)
         env._update_robot_state()
-        env.compute_observations()  # Same-tick selective reset, as used by precision_dr.
+        env.compute_observations()  # Same policy tick after a selective reset.
         torch.testing.assert_close(env.sensor_history.history[1:], history[1:], rtol=0., atol=0.)
         torch.testing.assert_close(env.sensor_history.history[0], env.sensor_history.history[0, -1:].expand_as(history[0]), rtol=0., atol=0.)
         assert bool(env.sensor_history.valid.all())
@@ -227,27 +231,16 @@ def evaluate_estimator(args):
                               sensor_hold_steps=1 if condition == 'nominal' else 2)
             env.add_noise = condition != 'nominal'
             initial_state = None
-            selections = [('truth', parent_actor, candidate_estimator)]
-            if frozen:
-                selections.append(('frozen_estimated', frozen['actor_state_dict'], frozen['velocity_estimator']['model']))
-            selections.append(('estimated', candidate_actor, candidate_estimator))
-            for label, actor_state, estimator_state in selections:
-                source = 'truth' if label == 'truth' else 'estimated'
+            for source, actor_state in (("truth", parent_actor), ("estimated", candidate_actor)):
                 runner.alg.actor.load_state_dict(actor_state)
-                runner.alg.estimator.load_state_dict(estimator_state)
-                env.sensor_history = SensorHistory(n, env.velocity_estimator_spec(), sensor_cfg, env.device)
-                set_seed(seeds[condition != 'nominal'])
-                env.set_fixed_command((0., 0., 0.))
-                env.reset()
-                env.compute_observations()
-                state_at_start = torch.cat((env.base_pos, env.base_quat, env.dof_pos, env.dof_vel), dim=1).clone()
+                state_at_start = reset_trial(env, sensor_cfg, seeds[condition != 'nominal'])
                 if initial_state is None:
                     initial_state = state_at_start
                 else:
                     torch.testing.assert_close(state_at_start, initial_state, rtol=0., atol=0.)
                 policy = inference_policy(runner, env, source)
                 data = {k: [] for k in ('histories', 'estimate', 'target', 'commands', 'velocity', 'angular',
-                    'position', 'base_clearance', 'rpy', 'actions', 'fallen', 'contacts', 'reset', 'reset_frames',
+                    'position', 'heading', 'base_clearance', 'rpy', 'actions', 'fallen', 'contacts', 'reset', 'reset_frames',
                     'wheel_speed', 'leg_target', 'wheel_target', 'valid')}
                 active = torch.ones(n, dtype=torch.bool, device=env.device)
                 with torch.inference_mode():
@@ -255,8 +248,6 @@ def evaluate_estimator(args):
                         t = tick * env.dt
                         if tick % 5 == 0:  # Navigation publishes at 10 Hz, policy at 50 Hz.
                             gain = min(1., (t-1.)/.5) if 1 <= t < 4 else -.5 if 6 <= t < 8 else .5 if 8 <= t < 10 else 0.
-                            if three_way:
-                                gain = min(1., (t-1.4)/.6) if 1.4 <= t < 4.6 else -.5 if 10.6 <= t < 13.6 else .5 if 13.6 <= t < 16 else 0.
                             env.set_commands(command * gain)
                             env.compute_observations()
                         obs = env.get_observations()
@@ -267,12 +258,17 @@ def evaluate_estimator(args):
                         _, estimate = runner.alg.velocity_input(obs['estimator_history'])
                         data['estimate'].append(estimate.clone())
                         data['commands'].append(env.commands.clone())
+                        if source == 'truth' and cfg.config_version >= 6:
+                            obs = obs.clone(recurse=False)
+                            obs['policy'] = obs['policy'].clone()
+                            obs['policy'][:, :3] = obs['velocity_target'] * env.obs_scales.lin_vel
                         actions = policy(obs)
                         if condition != 'nominal' and tick == round(push_time/env.dt):
                             env.push_force[:, 0, :2] = torch.tensor([24., 18.], device=env.device)
                             env.push_steps_left[:] = round(.15/env.cfg.sim.dt)
                         env.step(actions)
                         state = env.transition_state
+                        data['heading'].append(heading_wxyz(state['base_quat']).clone())
                         data['valid'].append(active.clone())
                         active &= ~state['reset_buf'].bool()
                         data['wheel_speed'].append(state['dof_vel'][:, env.wheel_action_indices].clone())
@@ -285,11 +281,8 @@ def evaluate_estimator(args):
                             data[key].append(state[field].clone())
                         data['contacts'].append((state['nonfoot_contact_count'] + state['undesired_self_pair_count']).clone())
                 arrays = {k: torch.stack(v).cpu().numpy() for k, v in data.items()}
-                name = f'{condition}_{label}'
-                stops = [('ordinary_stop', 4.6, 10.6), ('final_stop', 16., duration)] if three_way else None
-                if three_way and condition != 'nominal':
-                    stops = [('ordinary_stop', 4.6, 10.6), ('pre_push_stop', 16., push_time), ('post_push_recovery', push_time, duration)]
-                report['results'][name] = dict(zip(cases, metrics(arrays, env.dt, stops)))
+                name = f'{condition}_{source}'
+                report['results'][name] = dict(zip(cases, metrics(arrays, env.dt)))
                 for row in report['results'][name].values():
                     row['velocity_source'] = source
                 # Keep temporal arrays for analysis; flat history alone is a portable export input.
@@ -298,9 +291,6 @@ def evaluate_estimator(args):
                 print(f"Completed {name}: {len(histories)} ticks x {n} held-out episodes", flush=True)
             report['comparisons'][condition] = compare(list(report['results'][f'{condition}_truth'].values()),
                                                        list(report['results'][f'{condition}_estimated'].values()))
-            if frozen:
-                report['comparisons'][condition+'_frozen'] = compare(list(report['results'][f'{condition}_truth'].values()),
-                    list(report['results'][f'{condition}_frozen_estimated'].values()))
         model = deployment_policy(runner, env)
         sample = env.sensor_history.history[:1].cpu()
         torch.set_num_threads(1)
@@ -313,7 +303,7 @@ def evaluate_estimator(args):
         report['runtime_cpu_batch1_ms'] = 1000 * (perf_counter()-start) / 1000
         report['wall_s'] = perf_counter()-started
         report['passed'] = all(v['passed'] for v in report['comparisons'].values())
-        report['qualification'] = 'simulation regression screen only; source-yaw physics mismatch remains unresolved'
+        report['qualification'] = 'Descriptive simulation regression under the declared command and sensor conditions.'
         write_json(out / 'metrics.json', report)
         print(f"Estimator screen passed: {report['passed']}; report {out / 'metrics.json'}", flush=True)
     finally:

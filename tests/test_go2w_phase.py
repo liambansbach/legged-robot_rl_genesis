@@ -22,6 +22,24 @@ def registered_config():
 
 class PhaseTests(unittest.TestCase):
 
+    def test_exact_kernel_zero_symmetry_monotonic_bounded_and_large_errors(self):
+        from robot_gym.envs.go2w.phase import broad_precision_tracking, huber
+        e = torch.tensor([0., 1e-9, .003, .005, .01, .03, .06, .1, .5, 1., 2.], dtype=torch.float64)
+        for scale in (.25, .15, .35):
+            r = broad_precision_tracking(e, scale, .03, .25)
+            expected = 1 - huber(e/scale) + .25*torch.expm1(-e/.03)
+            torch.testing.assert_close(r, expected, rtol=0, atol=0)
+            self.assertEqual(float(r[0]), 1.)
+            self.assertTrue((r[:-1] > r[1:]).all())
+            torch.testing.assert_close(r, broad_precision_tracking(-e, scale, .03, .25))
+            precision = 1 - huber(e/scale) - r
+            self.assertTrue(((precision >= 0) & (precision <= .25+1e-14)).all())
+            self.assertAlmostEqual(float(r[-2]-r[-1]), 1/scale, places=12)
+            old = broad_precision_tracking(e, scale, .03, .25, 'gaussian')
+            torch.testing.assert_close(old, 1-huber(e/scale)+.25*torch.expm1(-.5*(e/.03).square()))
+        with self.assertRaisesRegex(ValueError, 'Unknown'):
+            broad_precision_tracking(e, .25, .03, .25, 'typo')
+
     def test_phase_mirror_and_double_support(self):
         p = torch.arange(80) / 80
         command = torch.tensor([[0., .3, .8]]).expand(80, -1)
@@ -85,6 +103,7 @@ class PhaseTests(unittest.TestCase):
         env.robot = SimpleNamespace(get_pos=lambda: torch.zeros(2, 3),
                                     get_quat=lambda: torch.tensor([[1., 0., 0., 0.]]).expand(2, -1))
         env.add_noise = False
+        env._recovery_critic_features = lambda: torch.zeros(2, 9)
         env.compute_observations()
         before = env.obs_buf.clone()
         env.compute_observations()

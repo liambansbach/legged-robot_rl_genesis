@@ -1,6 +1,7 @@
 from .base_config import BaseConfig
 
 class LeggedRobotCfg(BaseConfig):
+    physics_state_version = 2  # Body roll/pitch and summed normal loads per ground link.
     velocity_estimator = None  # Missing saved fields also mean disabled.
     class env:
         record_command_families = False
@@ -22,9 +23,12 @@ class LeggedRobotCfg(BaseConfig):
         # "random"             -> WARNING!! randomly choose one entry from options - preferably use mixed mode to lower simulation overhead
         # or directly one Genesis terrain type, e.g. "wave_terrain"
         mode = "plane"
-        patch_size_m = [32., 48.]  # Length and full width of a mild strip.
-        spawn_fractions = [0.8, 0.1, 0.1]  # Used only in mild mode; 0.8 m grid spacing suffices.
-        relief_m = 0.01
+        patch_size_m = [8., 12.]  # Length and full width of a mild strip.
+        spawn_fractions = [0.7, 0.2, 0.1]  # Flat, uneven, and signed ramps at reset.
+        spawn_jitter_fraction = .55  # Fraction of each patch half-width used for random XY.
+        relief_m = .027  # Maximum uneven height above or below the local mean.
+        relief_rms_m = .009
+        wavelength_range_m = [.5, 2.]
         ramp_degrees = 4.
 
         # used only when mode == "random" but the list shows all possible terrain types that can manually set as "mode" or be used in the "mixed" mode:
@@ -48,8 +52,7 @@ class LeggedRobotCfg(BaseConfig):
         n_subterrains = [7, 7]  # Odd counts give a central terrain tile.
         subterrain_size = [4.0, 4.0]  # Each dimension must be divisible by horizontal_scale.
  
-        # lower horizontal_scale = finer mesh = less low-poly look
-        horizontal_scale = 0.25   # basically the grid size of each tile in meters   0.25 
+        horizontal_scale = 0.25  # Horizontal grid spacing (m).
         vertical_scale = 0.005    # The height of each step in the subterrain in meters. 0.025
 
         randomize = False
@@ -97,7 +100,7 @@ class LeggedRobotCfg(BaseConfig):
             class pyramid_sloped_terrain:
                 slope = 0.25
 
-            class discrete_obstacles_terrain: # TODO not working yet
+            class discrete_obstacles_terrain:
                 max_height = 0.05
                 min_size = 0.25
                 max_size = 1.0
@@ -151,10 +154,10 @@ class LeggedRobotCfg(BaseConfig):
         passive_damping = None
         passive_frictionloss = None
         control_type = 'P' # P: position, V: velocity, T: torques. Can also be a per-joint dict.
-        # PD Drive parameters:
+        # PD gains accept a scalar or a joint-name mapping.
         stiffness = {'joint_a': 10.0, 'joint_b': 15.}  # [N*m/rad]
         damping = {'joint_a': 1.0, 'joint_b': 1.5}     # [N*m*s/rad]
-        dof_vel_limits = {'joint_a': 6.0, 'joint_b': 6.0}   # [rad/s]
+        dof_vel_limits = None  # Read URDF speed limits or supply a joint-name mapping.
         # action scale:
         # P: target angle = action_scale * action + default angle
         # V: target velocity = action_scale * action
@@ -174,7 +177,7 @@ class LeggedRobotCfg(BaseConfig):
         merge_fixed_links = True
         links_to_keep = None
 
-        # following values are automatically set by the URDF reader in "legged_robot.py"!
+        # Optionally assert the authored joint order. Each task supplies its contact links.
         joint_names = None
         foot_link_names = None
         
@@ -223,8 +226,6 @@ class LeggedRobotCfg(BaseConfig):
             dof_acc = -2.5e-7
             base_height = -0. 
             feet_air_time =  0.0
-            collision = 0.0
-            feet_stumble = 0.0 
             action_rate = -0.01
             stand_still = 0.25
             feet_slide = -0.0
@@ -236,8 +237,7 @@ class LeggedRobotCfg(BaseConfig):
         soft_dof_pos_limit = 0.9 # [%] percentage of urdf limits, values above this limit are penalized
 
         base_height_target = 1.
-        max_contact_force = 100. # forces above this value are penalized#
-        contact_force_threshold = 7. # [Nm] forces above this value are counted as a contact for stumble and air time rewards
+        contact_force_threshold = 7. # [N] forces above this value are counted as a contact for stance detection
 
     class termination:
         base_height_threshold = 0.25 # [m], if the robot's base is below this height, the episode is terminated
@@ -250,7 +250,6 @@ class LeggedRobotCfg(BaseConfig):
             ang_vel = 1.0
             dof_pos = 1.0
             dof_vel = 1.0
-            height_measurements = 1.0
         clip_observations = 100.
         clip_actions = 10.
 
@@ -263,9 +262,7 @@ class LeggedRobotCfg(BaseConfig):
             lin_vel = 0.1
             ang_vel = 0.2
             gravity = 0.05
-            height_measurements = 0.1
 
-    # viewer camera:
     class viewer:
         max_fps = 60
         ref_env = [0]
@@ -305,7 +302,7 @@ class LeggedRobotCfg(BaseConfig):
         friction_torsional = 0.0
         ground_friction = 0.1  # max-pair rule: must not mask low robot friction
 
-        # dont manually set these! They will automatically set if domain randomization needs it.
+        # Domain randomization enables batched properties when needed.
         batch_links_info = False
         batch_dofs_info = False
 

@@ -3,71 +3,14 @@
 Ordinary replay restores complete saved configurations before these measurements.
 """
 
-import json
 from pathlib import Path
 import numpy as np
 import torch
-import yaml
 
 from robot_gym.utils.diagnostics import (
-    config_differences, sha256, wheel_cylinders, summed_normal_force,
-    cylinder_clearance, heading_wxyz, rotate_wxyz,
+    wheel_cylinders, summed_normal_force,
+    cylinder_clearance, heading_wxyz,
 )
-
-
-def check_reference_contract(config_path, env_cfg, train_cfg):
-    """Check the training contract BEFORE intentional evaluation overrides.
-
-    Reward/command-exposure differences are reported, not treated as changed physics.
-    No inferred legacy defaults: a missing config requires an explicit audited file.
-    """
-    config_path = Path(config_path)
-    if not config_path.is_file():
-        raise ValueError(
-            f"Reference config missing: {config_path}; supply --reference_config with an audited config"
-        )
-    saved = yaml.safe_load(config_path.read_text())
-    differences = config_differences(
-        saved, {"env_cfg": env_cfg, "train_cfg": train_cfg}
-    )
-    important = (
-        "env_cfg.control.",
-        "env_cfg.normalization.",
-        "env_cfg.sim.",
-        "env_cfg.asset.",
-        "env_cfg.terrain.",
-        "env_cfg.init_state.default_joint_angles.",
-        "env_cfg.init_state.pos",
-        "env_cfg.init_state.rot",
-        "env_cfg.env.num_observations",
-        "env_cfg.env.num_privileged_obs",
-        "env_cfg.env.num_actions",
-        "train_cfg.actor.",
-        "train_cfg.critic.",
-        "train_cfg.runner.obs_groups.",
-    )
-    # These are execution choices, not actuator/observation/physics constants.
-    execution = {
-        "env_cfg.sim.batch_dofs_info",
-        "env_cfg.sim.batch_links_info",
-        "env_cfg.sim.performance_mode",
-        "env_cfg.sim.deterministic",
-    }
-    mismatches = {
-        k: v
-        for k, v in differences.items()
-        if k.startswith(important) and k not in execution
-    }
-    if mismatches:
-        raise ValueError(
-            "Reference actuator/observation/physics contract mismatch:\n"
-            + json.dumps(mismatches, indent=2)
-        )
-    return {
-        "path": str(config_path.resolve()),
-        "sha256": sha256(config_path),
-        "differences": differences,
-    }
 
 
 def check_continuation_output(checkpoint, output):
@@ -126,7 +69,6 @@ class PhysicsDiagnostics:
             .abs()
             .amax(dim=0),
             "summed_normal_ground_force": self.normal_force.clone(),
-            "legacy_force_support": e.foot_contacts.clone(),
             "wheel_clearance": cylinder_clearance(e.foot_pos, q, *self.geometry,
                                                   surface=getattr(e, 'terrain_surface', None)),
             "base_quat_wxyz": e.base_quat.clone(),
@@ -165,61 +107,91 @@ def loaded_properties(env):
     return result
 
 
-
-
-class ReferenceCapture(PhysicsDiagnostics):
-    """Read-only bounded 200 Hz capture through the existing substep hook."""
-
-    def __init__(self, env, contact_details=False):
-        super().__init__(env)
-        self.rows = []
-        self.contact_details = contact_details
-
-    def after_substep(self):
-        super().after_substep()
-        e, r = self.env, self.env.robot
-        quat = r.get_quat()
-        inverse = quat.clone()
-        inverse[..., 1:] *= -1
-        pos = r.get_links_pos(e.foot_link_indices_local)
-        wheel_quat = r.get_links_quat(e.foot_link_indices_local)
-        contacts = e.ground_contacts()
-        links = torch.cat((contacts["link_a"], contacts["link_b"]), dim=1)
-        valid = torch.cat((contacts["valid_mask"], contacts["valid_mask"]), dim=1)
-        force = contacts["normal_load"].repeat(1, 2)
-        robot_side = (links >= r.link_start) & (links < r.link_end)
-        wheel_side = (links[..., None] == e.foot_link_indices).any(dim=-1)
-        targets = (e.applied_actions * e.action_scale).clone()
-        targets[:, e.leg_action_indices] += e.default_dof_pos[:, e.leg_action_indices]
-        values = {
-            "q": r.get_dofs_position(e.joint_dof_idx), "dq": r.get_dofs_velocity(e.joint_dof_idx),
-            "base_pos": r.get_pos(), "base_quat": quat,
-            "linear_body": rotate_wxyz(inverse, r.get_vel()),
-            "angular_body": rotate_wxyz(inverse, r.get_ang()),
-            "targets": targets, "control_force": self.substep_forces[-1],
-            "wheel_normal_force": summed_normal_force(contacts, e.foot_link_indices),
-            "clearance": cylinder_clearance(pos, wheel_quat, *self.geometry, surface=e.terrain_surface),
-            "nonwheel_normal_force": (force * (valid & robot_side & ~wheel_side)).sum(dim=1, keepdim=True),
+def summarize(
+    data, commands, done, dt, transition, leg_ids, limits, default_pos, action_scale
+):
+    """Per-condition outcomes kept alongside survivor-only errors; units remain explicit."""
+    velocity = np.concatenate(
+        (
+            data["base_linear_velocity_body"][..., :2],
+            data["base_angular_velocity_body"][..., 2:3],
+        ),
+        axis=-1,
+    )
+    result = []
+    for i in range(done.shape[1]):
+        fallen = bool(done[:, i].any())
+        end = int(np.flatnonzero(done[:, i])[0] + 1) if fallen else len(done)
+        support = data["foot_contacts"][:end, i]
+        final = slice(max(0, end - round(2 / dt)), end)
+        target = data["leg_position_targets"][final, i]
+        margin = action_scale[leg_ids] - np.abs(target - default_pos[leg_ids])
+        item = {
+            "fell": fallen,
+            "reset_count": int(done[:, i].sum()),
+            "nonwheel_ground_contact_steps": int(
+                (data["nonfoot_contact_count"][:end, i] > 0).sum()
+            )
+            if "nonfoot_contact_count" in data
+            else None,
+            "measurement_end_step_exclusive": end,
+            "physical_summary_window": "Up to first fall inclusive; final window is its last <=2 seconds",
+            "absolute_world_xyz_displacement_m": np.abs(
+                data["base_position"][end - 1, i] - data["base_position"][0, i]
+            ).tolist(),
+            "survivor_velocity_rmse_vx_vy_yaw": None
+            if fallen
+            else np.sqrt(((velocity[:, i] - commands) ** 2).mean(axis=0)).tolist(),
+            "final_velocity_all_six_axes": np.r_[
+                data["base_linear_velocity_body"][final, i].mean(axis=0),
+                data["base_angular_velocity_body"][final, i].mean(axis=0),
+            ].tolist(),
+            "unloaded_wheel_sample_fraction": float((~support).mean()),
+            "any_wheel_unloaded_fraction": float((~support).any(axis=-1).mean()),
+            "geometric_clearance_min_max_m": [
+                float(data["wheel_clearance"][:end, i].min()),
+                float(data["wheel_clearance"][:end, i].max()),
+            ],
+            "geometric_gap_gt_1mm_wheel_sample_fraction": float(
+                (data["wheel_clearance"][:end, i] > 0.001).mean()
+            ),
+            "final_mean_normal_ground_force_N": data["summed_normal_ground_force"][
+                final, i
+            ]
+            .mean(axis=0)
+            .tolist(),
+            "final_mean_control_torque_Nm": data["control_torques"][final, i]
+            .mean(axis=0)
+            .tolist(),
+            "all_substeps_peak_abs_control_torque_Nm": data[
+                "control_torques_substep_max_abs"
+            ][:end, i]
+            .max(axis=0)
+            .tolist(),
+            "torque_limit_margin_Nm": (
+                limits - data["control_torques_substep_max_abs"][:end, i].max(axis=0)
+            ).tolist(),
+            "final_leg_target_offset_margin_rad": margin.min(axis=0).tolist(),
+            "final_leg_position_error_rad": (
+                data["dof_position"][final, i][:, leg_ids] - default_pos[leg_ids]
+            )
+            .mean(axis=0)
+            .tolist(),
+            "final_height_m": float(data.get("base_clearance", data["base_position"][..., 2])[final, i].mean()),
+            "post_stop_absolute_drift": None,
         }
-        if self.contact_details:
-            # Existing public getter, world axes. Missing fields stay absent.
-            # Padded entries are meaningful only where contact_valid_mask is true.
-            for key in ("position", "normal", "force_a", "force_b", "link_a", "link_b", "valid_mask"):
-                if key in contacts:
-                    values["contact_" + key] = contacts[key]
-        self.rows.append({k: v[0].detach().clone() for k, v in values.items()})
-
-
-def spectrum(values, frequency):
-    if len(values) < 4:
-        return None
-    values = np.asarray(values, dtype=float).reshape(len(values), -1)
-    values = values - values.mean(axis=0)
-    power = (np.abs(np.fft.rfft(values * np.hanning(len(values))[:, None], axis=0)) ** 2).sum(axis=1)
-    power[0] = 0
-    frequencies = np.fft.rfftfreq(len(values), 1 / frequency)
-    peak = int(np.argmax(power))
-    near = (frequencies >= 24) & (frequencies <= min(26, frequency / 2))
-    return {"peak_Hz": float(frequencies[peak]), "sample_Hz": frequency,
-            "resolution_Hz": frequency / len(values),
-            "near_25Hz_power_fraction": float(power[near].sum() / power.sum()) if power.sum() else 0}
+        if transition is not None and not fallen:
+            # Boundary is the state immediately before the first zero command.
+            pos = data["base_position"][transition - 1 :, i]
+            heading = np.unwrap(data["base_heading"][transition - 1 :, i])
+            item["post_stop_absolute_drift"] = {
+                "absolute_world_xyz_m": np.abs(pos[-1] - pos[0]).tolist(),
+                "xy_displacement_m": float(np.linalg.norm(pos[-1, :2] - pos[0, :2])),
+                "xy_path_length_m": float(
+                    np.linalg.norm(np.diff(pos[:, :2], axis=0), axis=1).sum()
+                ),
+                "absolute_heading_rad": float(abs(heading[-1] - heading[0])),
+                "heading_total_variation_rad": float(np.abs(np.diff(heading)).sum()),
+            }
+        result.append(item)
+    return result

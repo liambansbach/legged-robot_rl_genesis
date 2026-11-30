@@ -21,7 +21,7 @@ def train(args):
         raise ValueError("--velocity_source is replay-only; training inputs are selected by --estimator_stage")
     started = perf_counter()
     cfg, training = task_registry.get_cfgs(args.task)
-    update_cfg_from_args(cfg, training, args)
+    cfg, training = update_cfg_from_args(cfg, training, args)
     task_registry.get_task_class(args.task).validate_training(args, cfg, training)
     cfg.seed = training.seed
     env, _ = task_registry.make_env(args.task, args=args, env_cfg=cfg)

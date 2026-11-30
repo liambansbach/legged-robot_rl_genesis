@@ -9,7 +9,7 @@ from robot_gym.utils.replay import configure_fixed_command, configure_nominal
 
 
 def should_export_policy(args):
-    return args.export and not args.no_export
+    return args.export
 
 
 def configure_play(cfg, args):

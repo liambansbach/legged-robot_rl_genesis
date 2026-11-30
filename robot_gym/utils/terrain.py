@@ -33,6 +33,7 @@ class TerrainSpec:
     metadata: Optional[Dict[str, Any]] = None
     spawn_centers: Optional[Dict[str, Tuple[float, float]]] = None
     spawn_probabilities: Optional[List[float]] = None
+    spawn_half_widths: Optional[List[Tuple[float, float]]] = None
 
 
 MILD_PATCHES = ("flat", "uneven", "uphill", "downhill", "left_high", "right_high")
@@ -58,7 +59,23 @@ def mild_heightfield(cfg):
     slope = np.tan(np.deg2rad(cfg.ramp_degrees))
     # Taper the ends of the uneven strip so every patch joins at the same elevation.
     taper = np.clip((length / 2 - abs(x - uneven)) / (length / 16), 0, 1)
-    height = cfg.relief_m * taper * (.6 * np.sin(1.1*x + .6*y) + .4 * np.cos(.7*x - 1.2*y))
+    wavelengths = getattr(cfg, "wavelength_range_m", None)
+    if wavelengths is None:  # Published mild fields.
+        height = cfg.relief_m * taper * (.6 * np.sin(1.1*x + .6*y) + .4 * np.cos(.7*x - 1.2*y))
+    else:
+        short, long = wavelengths
+        if not 2 * spacing <= short <= long or not 0 < cfg.relief_rms_m <= cfg.relief_m:
+            raise ValueError("Mild relief needs resolved wavelengths and positive RMS below the peak")
+        # Fixed surface across runs; individual resets explore different parts of it.
+        rng = np.random.default_rng(42)
+        height = np.zeros((len(x), y.shape[1]))
+        for wavelength in np.geomspace(short, long, 12):
+            direction, phase = rng.uniform(0., 2 * np.pi, 2)
+            distance = np.cos(direction) * x + np.sin(direction) * y
+            height += np.cos(2 * np.pi / wavelength * distance + phase)
+        interior = height[taper[:, 0] == 1]
+        height = (height - interior.mean()) * (cfg.relief_rms_m / interior.std())
+        height = taper * np.clip(height, -cfg.relief_m, cfg.relief_m)
     height += slope * np.maximum(length / 2 - abs(x - ridge), 0)
     blend = np.sin(np.clip((x - ramp_end) / blend_length, 0, 1) * np.pi/2)
     height += slope * blend * (width / 4 - abs(y))
@@ -258,9 +275,11 @@ def build_terrain_spec(cfg) -> TerrainSpec:
     """
     selected_type = _resolve_top_level_terrain_type(cfg)
 
-    ground_surface = gs.surfaces.Default(
-        color=tuple(getattr(cfg, "color", (0.5, 0.5, 0.5)))
-    )
+    color = tuple(getattr(cfg, "color", (0.5, 0.5, 0.5)))
+    compact_mesh = selected_type == "mild" and getattr(cfg, "wavelength_range_m", None) is not None
+    # Genesis losslessly simplifies the closed mesh. Apply uniform color afterwards
+    # to avoid its quadratic UV remapping pass for a texture that needs no UVs.
+    ground_surface = gs.surfaces.Default(double_sided=True) if compact_mesh else gs.surfaces.Default(color=color)
 
     if selected_type == "mild":
         fractions = list(cfg.spawn_fractions)
@@ -270,8 +289,23 @@ def build_terrain_spec(cfg) -> TerrainSpec:
         morph = gs.morphs.Terrain(height_field=heights, horizontal_scale=cfg.horizontal_scale,
                                   vertical_scale=1., pos=pos, name=None)
         flat, uneven, ramp = fractions
-        return TerrainSpec("mild", morph, ground_surface, metadata={"mode": "mild", "pos": pos},
-                           spawn_centers=centers, spawn_probabilities=[flat, uneven] + [ramp / 4] * 4)
+        jitter = getattr(cfg, "spawn_jitter_fraction", 0.)
+        half_widths = None
+        if jitter:
+            if not 0 < jitter < 1:
+                raise ValueError("spawn_jitter_fraction must be between zero and one")
+            length, width = cfg.patch_size_m
+            bounds = [(length/2, width/2), (7*length/16, width/2), (length/4, width/2),
+                      (length/4, width/2), (length/4, width/6), (length/4, width/6)]
+            half_widths = [(jitter * dx, jitter * dy) for dx, dy in bounds]
+        metadata = {"mode": "mild", "pos": pos}
+        if compact_mesh:
+            # Genesis terrain contacts read the height field directly. Limit the auxiliary mesh SDF.
+            metadata["sdf_max_res"] = 32
+            metadata["mesh_color"] = color if len(color) == 4 else (*color, 1.)
+        return TerrainSpec("mild", morph, ground_surface, metadata=metadata,
+                           spawn_centers=centers, spawn_probabilities=[flat, uneven] + [ramp / 4] * 4,
+                           spawn_half_widths=half_widths)
 
     # ------------------------------------------------------------------
     # 1) Simple infinite plane
@@ -337,11 +371,23 @@ def build_terrain_spec(cfg) -> TerrainSpec:
         subterrain_parameters=_get_global_terrain_params(cfg),
     )
 
+    centers = None
+    widths = None
+    probabilities = None
+    jitter = getattr(cfg, "spawn_jitter_fraction", 0.)
+    if jitter:
+        nx, ny = cfg.n_subterrains
+        sx, sy = cfg.subterrain_size
+        centers = {f"{i},{j}": (pos[0] + (i+.5)*sx, pos[1] + (j+.5)*sy)
+                   for i in range(nx) for j in range(ny)}
+        widths = [(jitter * sx/2, jitter * sy/2)] * len(centers)
+        probabilities = [1 / len(centers)] * len(centers)
     return TerrainSpec(
         terrain_type=selected_type,
         morph=morph,
         surface=ground_surface,
         subterrain_types=subterrain_types,
+        spawn_centers=centers, spawn_half_widths=widths, spawn_probabilities=probabilities,
         metadata={
             "mode": selected_type,
             "n_subterrains": tuple(cfg.n_subterrains),

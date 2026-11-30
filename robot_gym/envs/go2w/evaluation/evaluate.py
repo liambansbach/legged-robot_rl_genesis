@@ -2,9 +2,6 @@
 
 import json
 from pathlib import Path
-from time import perf_counter
-
-PROCESS_STARTED = perf_counter()
 
 import numpy as np
 import torch
@@ -13,7 +10,7 @@ from genesis.utils.geom import inv_quat, transform_by_quat
 from robot_gym.envs import task_registry
 from robot_gym.utils.helpers import class_to_dict
 from robot_gym import ROBOT_GYM_ROOT_DIR
-from .diagnostics import PhysicsDiagnostics, loaded_properties
+from .diagnostics import PhysicsDiagnostics, loaded_properties, summarize
 from robot_gym.utils.diagnostics import (
     config_differences,
     manifest,
@@ -128,20 +125,29 @@ def pose_recovery_metrics(
     }
 
 
-def wheel_mobility_metrics(contacts, wheel_link_height, contact_height):
-    """Contact transitions and nominal-height proxy for an explicitly selected window."""
+def wheel_mobility_metrics(contacts, wheel_clearance, legacy_nominal_gap=None):
+    """Contact transitions and measured cylinder gap for unloaded wheel samples."""
     result = {
-        "airborne_wheel_clearance_above_nominal_m": None,
-        "airborne_wheel_samples": 0,
+        "unloaded_wheel_clearance_m": None,
+        "unloaded_wheel_samples": 0,
         "wheel_contact_transition_count_mean_per_environment": None,
-        "clearance_definition": "max(0, wheel_link_z - nominal contact height) when contact flag is false; nominal-height proxy, not tilted-cylinder ground gap; false flags can mean unloading",
+        "clearance_definition": "Positive normal gap of the oriented wheel cylinder to the local terrain face when the configured contact flag is false",
     }
+    if legacy_nominal_gap is not None:
+        # Retain the published pre-v6 comparison under its original field name.
+        proxy = np.maximum(0, legacy_nominal_gap[~contacts])
+        result.update(
+            airborne_wheel_samples=int(proxy.size),
+            airborne_wheel_clearance_above_nominal_m=(dict(mean=float(proxy.mean()),
+                p90=float(np.percentile(proxy, 90)), maximum=float(proxy.max())) if proxy.size else None),
+            legacy_clearance_definition="World wheel-link Z minus nominal flat-ground contact height, clipped at zero",
+        )
     if contacts.shape[1] == 0:
         return result
-    clearance = np.maximum(0, wheel_link_height - contact_height)[~contacts]
-    result["airborne_wheel_samples"] = int(clearance.size)
+    clearance = np.maximum(0, wheel_clearance[~contacts])
+    result["unloaded_wheel_samples"] = int(clearance.size)
     if clearance.size:
-        result["airborne_wheel_clearance_above_nominal_m"] = {
+        result["unloaded_wheel_clearance_m"] = {
             "mean": float(clearance.mean()),
             "p90": float(np.percentile(clearance, 90)),
             "maximum": float(clearance.max()),
@@ -152,13 +158,8 @@ def wheel_mobility_metrics(contacts, wheel_link_height, contact_height):
     return result
 
 
-def lateral_metrics(data, detail, dt, contact_height, initial_world_y=None):
-    """Full-case lateral diagnostics from raw traces; exclude any environment that fell.
-
-    Clearance is wheel-link height above the nominal contact height, conditioned
-    on the force-based contact flag being false. It is a nominal-height proxy,
-    not the ground gap of a tilted cylinder; unloading alone can clear the flag.
-    """
+def lateral_metrics(data, detail, dt, initial_world_y=None, legacy_contact_height=None):
+    """Full-case lateral diagnostics from surviving environments' raw traces."""
     survivors = ~(data[:, :, 9] > 0).any(axis=0)
     n = max(1, round(1.0 / dt))
     windows = {
@@ -177,8 +178,8 @@ def lateral_metrics(data, detail, dt, contact_height, initial_world_y=None):
     result.update(
         wheel_mobility_metrics(
             detail["foot_contacts"][:, survivors],
-            detail["wheel_link_height"][:, survivors],
-            contact_height,
+            detail["wheel_clearance"][:, survivors],
+            None if legacy_contact_height is None else detail["wheel_link_height"][:, survivors] - legacy_contact_height,
         )
     )
     for name, window in windows.items():
@@ -307,9 +308,8 @@ def diagnostic_metrics(
         "simultaneous_contacts_fraction": {
             str(k): float((ncontacts == k).mean()) for k in range(5)
         },
-        "any_wheel_airborne_fraction": float((ncontacts < 4).mean()),
-        "legacy_wheel_sample_false_fraction": float((~contacts).mean()),
-        "legacy_any_wheel_false_fraction": float((~contacts).any(axis=2).mean()),
+        "any_wheel_unloaded_fraction": float((ncontacts < 4).mean()),
+        "unloaded_wheel_sample_fraction": float((~contacts).mean()),
         "wheel_action_mean": actions.mean(axis=(0, 1)).tolist(),
         "wheel_velocity_mean": wheels.mean(axis=(0, 1)).tolist(),
         # Positive difference produces positive yaw for the common +Y wheel axes.
@@ -321,59 +321,69 @@ def diagnostic_metrics(
     return result
 
 
-def use_physics_diagnostics(args):
-    if args.eval_mode == "recovery_screen":
-        return False
-    if args.eval_mode == "sensor_sustained":
-        return False  # Attach the existing recorder only to informative cases.
-    if args.eval_mode == "transfer_screen":
-        return args.diagnostic_trace
-    if args.eval_mode in ("precision_screen", "precision_dr"):
-        return False
-    if args.eval_mode == "closed_loop":
-        return args.diagnostic_trace
-    return True
+def rollout_sequence(env, policy, schedule):
+    """Capture every pre-reset transition of the nominal restart schedule."""
+    history, dones, commands, phases = {}, [], [], []
+    start = 0
+    with torch.no_grad():
+        for command, seconds in schedule:
+            count = round(seconds / env.dt)
+            phase = {"command": command, "start": start, "steps": count, "recorded_steps": 0}
+            start += count
+            phases.append(phase)
+            for _ in range(count):
+                env.set_commands(command)
+                env.compute_observations()
+                _, _, done, _ = env.step(policy(env.get_observations()))
+                for key, value in env.transition_state.items():
+                    history.setdefault(key, []).append(value.clone())
+                dones.append(done.clone())
+                commands.append(command)
+                phase["recorded_steps"] += 1
+            phase["censored"] = False
+    data = {key: torch.stack(values).cpu().numpy() for key, values in history.items()}
+    data["done"] = torch.stack(dones).cpu().numpy()
+    data["command_stream"] = np.asarray(commands)
+    return data, phases
 
 
-def validate_velocity_mode(cfg, args):
-    """Reject actor-slot interventions that have no defined history intervention."""
-    from robot_gym.utils.velocity_estimator import selected_velocity_source
-    source = selected_velocity_source(cfg, getattr(args, "velocity_source", None))
-    if source == "estimated" and args.eval_mode == "sensor_sustained":
-        raise ValueError("sensor_sustained phase counterfactuals require actor-only truth input; "
-                         "use transfer_screen or --estimator_screen for estimated inference")
-    return source
+def evaluate_restarts(env, policy, out, prefix="hold"):
+    """Two fixed restart traces using the same policy, step and reset paths."""
+    report = {}
+    old_timeout = env.max_episode_length
+    env.max_episode_length = max(old_timeout, round(25 / env.dt))
+    try:
+        with torch.no_grad():
+            for name, positive, negative in (
+                (f"{prefix}_restart_vx", (0.1, 0, 0), (-0.1, 0, 0)),
+                (f"{prefix}_restart_yaw", (0, 0, 0.4), (0, 0, -0.4)),
+            ):
+                env.reset()
+                schedule = [(command, 6 if command == (0, 0, 0) else 3)
+                            for command in ((0, 0, 0), positive, (0, 0, 0), negative, (0, 0, 0))]
+                data, phases = rollout_sequence(env, policy, schedule)
+                np.savez_compressed(
+                    out / f"{name}.npz", **data, dt=env.dt,
+                )
+                report[name] = {
+                    "phases": phases,
+                    "episode_timeout_s": env.max_episode_length * env.dt,
+                    "fall_count": int(data["done"].sum()),
+                    "nonwheel_contact_steps": int((data["nonfoot_contact_count"] > 0).sum()),
+                    "trace": f"{name}.npz",
+                }
+                print(f"{name}: {report[name]}", flush=True)
+    finally:
+        env.max_episode_length = old_timeout
+    return report
 
 
 def evaluate(args):
-    if args.task != "go2w":
-        raise ValueError("The Go2-W command suite requires --task go2w. For another task use --estimator_screen.")
-    if args.eval_mode == "source_yaw":
-        from .source_yaw import evaluate_source_yaw
-        return evaluate_source_yaw(args)
+    from robot_gym.utils.velocity_estimator import inference_policy, selected_velocity_source
     if args.steps < 2:
         raise ValueError("--steps must be at least 2")
-    phase_offset = getattr(args, "eval_phase_offset", 0.)
-    if not np.isfinite(phase_offset) or not 0 <= phase_offset < 1 or (phase_offset and args.eval_mode != "sensor_sustained"):
-        raise ValueError("Phase offset must be in [0,1) and is only supported by sensor_sustained")
-    rolling_phase_zero = getattr(args, "eval_rolling_phase_zero", False)
-    if rolling_phase_zero and (args.eval_mode != "sensor_sustained" or phase_offset or args.transfer_cases):
-        raise ValueError("Rolling phase diagnostic requires sensor_sustained, default phase, and its bounded case set")
-    phase_transition = getattr(args, "eval_phase_transition", False)
-    if phase_transition and (args.eval_mode != "sensor_sustained" or rolling_phase_zero or args.transfer_cases):
-        raise ValueError("Phase transition requires sensor_sustained and its bounded case set")
-    noise_pushes = getattr(args, "eval_noise_pushes", False)
-    trace_cases = getattr(args, "diagnostic_trace_cases", None)
-    if trace_cases and (args.eval_mode != "sensor_sustained" or not args.diagnostic_trace):
-        raise ValueError("Case-specific substep capture requires sensor_sustained --diagnostic_trace")
-    if trace_cases:
-        from .diagnostic_bank import sensor_schedule
-        if not set(trace_cases) <= set(args.transfer_cases or sensor_schedule()):
-            raise ValueError("Substep capture cases must belong to the selected panel")
-    if noise_pushes and args.eval_mode != "precision_dr":
-        raise ValueError("Saved noise/push stress settings require precision_dr")
     cfg, train_cfg, checkpoint = task_registry.resolve_replay(args)
-    velocity_source = validate_velocity_mode(cfg, args)
+    velocity_source = selected_velocity_source(cfg, args.velocity_source)
     out = Path(args.output)
     if out.exists() and any(out.iterdir()):
         raise ValueError(f"Refusing to overwrite evaluation evidence: {out}")
@@ -383,9 +393,7 @@ def evaluate(args):
         from .recovery import configure_screen
         configure_screen(cfg, args)
     else:
-        cfg.env.num_envs = (
-            args.num_envs or {"nominal": 1, "sustained": 1, "sensor_sustained": 1, "closed_loop": 1, "precision_screen": 1, "precision_dr": 8, "transfer_screen": 1, "bank": 32, "equilibrium": 3}[args.eval_mode]
-        )
+        cfg.env.num_envs = args.num_envs or 1
     cfg.env.episode_length_s = max(
         20.0, 4 * args.steps * cfg.sim.dt * cfg.control.decimation
     )
@@ -395,59 +403,22 @@ def evaluate(args):
         cfg.env.capture_closed_loop = cfg.env.capture_precision = True
     from robot_gym.utils.replay import configure_nominal
     configure_nominal(cfg, args)
-    if noise_pushes:
-        cfg.noise.add_noise = original_cfg["noise"]["add_noise"]
-        cfg.domain_rand.push_robots = original_cfg["domain_rand"]["push_robots"]
-    if args.eval_mode in ("precision_screen", "precision_dr", "transfer_screen", "sensor_sustained"):
-        expected = 8 if args.eval_mode == "precision_dr" else 1
-        if cfg.env.num_envs != expected or args.seed != 1:
-            raise ValueError("Precision checks require explicit seed 1 and the matching batch")
-        cfg.env.episode_length_s = 30.0
-        if args.eval_mode == "sensor_sustained":
-            cfg.env.episode_length_s = max(60., args.episode_length_s or 60.)
-        cfg.env.capture_closed_loop = cfg.env.capture_precision = True
-        if args.eval_mode == "precision_dr":
-            cfg.domain_rand.action_delay_steps_range = [0, 2]
-            cfg.sim.batch_links_info = cfg.sim.batch_dofs_info = True
-        from .diagnostic_bank import precision_schedule, sensor_schedule, transfer_schedule
-        schedule = (sensor_schedule() if args.eval_mode == "sensor_sustained" else transfer_schedule() if args.eval_mode == "transfer_screen"
-                    else precision_schedule(args.eval_mode == "precision_dr"))
-        print("Isolated rolling phase diagnostic; bounded schedule will be recorded in metrics.json"
-              if rolling_phase_zero else "Saved-encoding phase transition; bounded schedule will be recorded in metrics.json"
-              if phase_transition else "Direct schedule: " + json.dumps(schedule), flush=True)
-    elif args.eval_mode == "closed_loop":
-        if cfg.env.num_envs != 1 or args.seed != 1:
-            raise ValueError("Closed-loop evaluation requires one environment, explicit seed 1")
-        cfg.env.episode_length_s = 30.0
-        cfg.env.capture_closed_loop = True
-        print("Closed-loop schedule: straight [0.5,0], left [0.5,0.1], right [0.5,-0.1]; "
-              "each 2 s settle, 12 s trapezoidal path, 3 s endpoint feedback, 3 s exact zero", flush=True)
-    elif args.eval_mode == "sustained":
-        if cfg.env.num_envs != 1:
-            raise ValueError("Sustained evaluation requires one environment")
-        cfg.env.episode_length_s = 40.0
-        from .diagnostic_bank import sustained_schedule
-        print("Sustained schedule (seconds): " + json.dumps(sustained_schedule()), flush=True)
-    elif args.eval_mode != "nominal":
+    if args.eval_mode == "recovery_screen":
         cfg.sim.batch_links_info = cfg.sim.batch_dofs_info = True
-        cfg.env.episode_length_s = 60.0
+        cfg.env.episode_length_s = 60.
     env, _ = task_registry.make_env("go2w", args=args, env_cfg=cfg)
     env.command_resampling_enabled = False
     train_cfg.runner.resume = True
     runner, train_cfg = task_registry.make_alg_runner(
         env, args=args, train_cfg=train_cfg, save_config=False
     )
-    from robot_gym.utils.velocity_estimator import inference_policy
     if args.eval_mode != "recovery_screen":
         policy = inference_policy(runner, env, getattr(args, "velocity_source", None))
     elif args.velocity_source is None and cfg.velocity_estimator:
         velocity_source = ["truth", "estimated"]
     out.mkdir(parents=True, exist_ok=True)
-    if use_physics_diagnostics(args):
+    if args.eval_mode == "nominal":
         env.physics_diagnostics = PhysicsDiagnostics(env)
-        if args.eval_mode == "transfer_screen":
-            from .diagnostics import ReferenceCapture
-            env.physics_diagnostics = ReferenceCapture(env)
     cfg = env.cfg
     write_json(
         out / "manifest.json",
@@ -473,45 +444,14 @@ def evaluate(args):
         finally:
             gs.destroy()
         return
-    if args.eval_mode in ("closed_loop", "precision_screen", "precision_dr", "transfer_screen", "sensor_sustained"):
-        from .diagnostic_bank import evaluate_closed_loop, evaluate_precision
-
-        startup = perf_counter() - PROCESS_STARTED
-        report = (evaluate_closed_loop(env, policy, out) if args.eval_mode == "closed_loop"
-                  else evaluate_precision(env, policy, out, args.eval_mode == "precision_dr",
-                                          transfer=args.eval_mode in ("transfer_screen", "sensor_sustained"),
-                                          case_names=getattr(args, "transfer_cases", None),
-                                          sensor=args.eval_mode == "sensor_sustained",
-                                          high_rate=args.diagnostic_trace, phase_offset=phase_offset,
-                                          high_rate_cases=trace_cases,
-                                          rolling_phase_zero=rolling_phase_zero, phase_transition=phase_transition))
-        shutdown = perf_counter()
-        report["velocity_source"] = velocity_source
-        gs.destroy()
-        report["wall_clock_s"].update(startup=startup, shutdown=perf_counter() - shutdown,
-                                      total=perf_counter() - PROCESS_STARTED)
-        report["timing_scope"] = "perf_counter from evaluator module imports through shutdown; final JSON write excluded"
-        # Include the summary's own size without pretending the write is free.
-        for _ in range(3):
-            write_json(out / "metrics.json", report)
-            report["output_bytes"] = {p.name: p.stat().st_size for p in out.iterdir() if p.is_file()}
-        write_json(out / "metrics.json", report)
-        print(args.eval_mode + " complete: " + json.dumps(report["wall_clock_s"]), flush=True)
-        return
-    if args.eval_mode == "sustained":
-        from .diagnostic_bank import evaluate_sustained
-
-        evaluate_sustained(env, policy, out)
-        gs.destroy()
-        return
-    if args.eval_mode != "nominal":
-        from .diagnostic_bank import evaluate_bank
-
-        evaluate_bank(env, policy, args, out)
-        gs.destroy()
-        return
     report = {
         "velocity_source": velocity_source,
+        "metric_schema_version": 2,
+        "roll_pitch_convention": "Body roll and pitch from extrinsic xyz angles (radians)",
+        "wheel_contact_definition": (
+            "Sum of normal loads per wheel exceeds threshold" if cfg.config_version >= 6
+            else "Any individual solver point on the wheel exceeds threshold"
+        ),
         "dt": env.dt,
         "seed": args.seed if args.seed is not None else train_cfg.seed,
         "checkpoint": str(runner.checkpoint_path),
@@ -542,7 +482,6 @@ def evaluate(args):
                     "wheel_actions",
                     "wheel_velocities",
                     "foot_positions_body",
-                    "wheel_link_height",
                     "base_rpy",
                 )
             }
@@ -578,9 +517,10 @@ def evaluate(args):
                     "wheel_actions": state["actions"][:, wheels],
                     "wheel_velocities": state["dof_vel"][:, wheels],
                     "foot_positions_body": foot_body,
-                    "wheel_link_height": state["foot_pos"][:, :, 2],
                     "base_rpy": state["rpy"],
                 }
+                if cfg.config_version < 6:
+                    detail_history.setdefault("wheel_link_height", []).append(state["foot_pos"][..., 2])
                 for key, value in detail.items():
                     detail_history[key].append(value)
                 for key in (
@@ -591,7 +531,6 @@ def evaluate(args):
                     "control_torques",
                     "control_torques_substep_max_abs",
                     "summed_normal_ground_force",
-                    "legacy_force_support",
                     "wheel_clearance",
                     "base_quat_wxyz",
                     "wheel_link_quat_wxyz",
@@ -705,8 +644,6 @@ def evaluate(args):
                 cfg.rewards.base_height_target,
                 hip_indices,
             )
-            from .diagnostic_bank import summarize
-
             metrics["physics_diagnostics_per_environment"] = summarize(
                 detail,
                 data[:, 0, :3],
@@ -720,13 +657,13 @@ def evaluate(args):
             )
             if name in {"vy_-0.1", "vy_0.1", "vy_-0.25", "vy_0.25"}:
                 metrics["lateral"] = lateral_metrics(
-                    data, detail, env.dt, cfg.asset.contact_height, initial_world_y
+                    data, detail, env.dt, initial_world_y, cfg.asset.contact_height if cfg.config_version < 6 else None
                 )
             if name.startswith("yaw_"):
                 metrics["yaw_mobility"] = wheel_mobility_metrics(
                     detail["foot_contacts"][args.steps :, ~fallen],
-                    detail["wheel_link_height"][args.steps :, ~fallen],
-                    cfg.asset.contact_height,
+                    detail["wheel_clearance"][args.steps :, ~fallen],
+                    detail["wheel_link_height"][args.steps :, ~fallen] - cfg.asset.contact_height if cfg.config_version < 6 else None,
                 )
                 metrics["yaw_mobility"]["window"] = (
                     "post_transition; surviving environments only"
@@ -792,8 +729,6 @@ def evaluate(args):
         "world_y",
         "wheel_action_saturation",
     ]
-    from .diagnostic_bank import evaluate_restarts
-
     prefix = "hold"
     report[f"{prefix}_restarts"] = evaluate_restarts(env, policy, out, prefix)
     (out / "metrics.json").write_text(json.dumps(report, indent=2, allow_nan=False))

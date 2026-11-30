@@ -27,16 +27,9 @@ class FixedCommandTests(unittest.TestCase):
     def test_export_is_opt_in(self):
         with patch.object(sys, "argv", ["play", "--task", "go2w"]):
             args = get_args()
-        self.assertFalse(args.no_export)
         self.assertFalse(should_export_policy(args))
         with patch.object(sys, "argv", ["play", "--task", "go2w", "--export"]):
             self.assertTrue(should_export_policy(get_args()))
-        for option in ("--no_export",):
-            with patch.object(sys, "argv", ["play", "--task", "go2w", option]):
-                self.assertFalse(should_export_policy(get_args()))
-
-
-
 
     def make_env(self, task):
         cls = task_registry.get_task_class(task)
@@ -80,6 +73,10 @@ class FixedCommandTests(unittest.TestCase):
             setattr(e, name, torch.zeros_like(e.dof_pos))
         e.feet_air_time = torch.zeros(3, 4)
         e.prev_foot_contacts = torch.zeros(3, 4, dtype=torch.bool)
+        e.foot_contacts = torch.zeros_like(e.prev_foot_contacts)
+        e.foot_normal_force = torch.zeros_like(e.feet_air_time)
+        e.base_contact = torch.zeros(3, dtype=torch.bool)
+        e.nonfoot_contact_count = torch.zeros(3, dtype=torch.long)
         e.action_history = torch.zeros(3, 2, len(e.joint_names))
         e.push_force = torch.zeros(3, 1, 3)
         e.push_torque = torch.zeros_like(e.push_force)
@@ -102,7 +99,8 @@ class FixedCommandTests(unittest.TestCase):
             setattr(e, name, Mock())
         e.common_step_counter, e.headless, e.add_noise = 0, False, False
         if task == "go2w":
-            from robot_gym.envs.go2w.straight_motion import StraightMotionReference
+            from robot_gym.envs.go2w.straight_motion import StraightMotionReference, CRITIC_RECOVERY_FIELDS
+            e._recovery_critic_features = Mock(return_value=torch.zeros(3, len(CRITIC_RECOVERY_FIELDS)))
             e.straight_reference = StraightMotionReference(e.num_envs, e.device, e.cfg.straight_motion)
             e.phase = torch.zeros(3)
             e.phase_offsets = torch.tensor([0., .5, .5, 0.])

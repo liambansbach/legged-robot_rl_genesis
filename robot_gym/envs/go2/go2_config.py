@@ -2,26 +2,7 @@ import numpy as np
 
 from robot_gym.envs.base.legged_robot_config import LeggedRobotCfg, LeggedRobotCfgPPO
 
-class GO2Cfg( LeggedRobotCfg ):
-    class init_state( LeggedRobotCfg.init_state ):
-        pos = (0.0, 0.0, 0.35) # x,y,z [m]
-        default_joint_angles = { # = target angles [rad] when action = 0.0
-            'FL_hip_joint': 0.1,   # [rad]
-            'RL_hip_joint': 0.1,   # [rad]
-            'FR_hip_joint': -0.1 ,  # [rad]
-            'RR_hip_joint': -0.1,   # [rad]
-
-            'FL_thigh_joint': 0.8,     # [rad]
-            'RL_thigh_joint': 1.0,   # [rad]
-            'FR_thigh_joint': 0.8,     # [rad]
-            'RR_thigh_joint': 1.0,   # [rad]
-
-            'FL_calf_joint': -1.5,   # [rad]
-            'RL_calf_joint': -1.5,    # [rad]
-            'FR_calf_joint': -1.5,  # [rad]
-            'RR_calf_joint': -1.5,    # [rad]
-        }
-
+class GO2Cfg(LeggedRobotCfg):
     class env(LeggedRobotCfg.env):
         # base_lin_vel(3) + base_ang_vel(3) + projected_gravity(3)
         # + commands(3) + dof_pos(12) + dof_vel(12) + actions(12) = 48
@@ -33,10 +14,6 @@ class GO2Cfg( LeggedRobotCfg ):
         send_timeouts = True
 
     class terrain(LeggedRobotCfg.terrain):
-        # for first stable experiments:
-        # mode = "plane"
-        # mode = "random_uniform_terrain"
-        # mode = "mixed"
         mode = "plane"
 
         curriculum = False
@@ -69,60 +46,39 @@ class GO2Cfg( LeggedRobotCfg ):
             lin_vel_y = [-0.4, 0.4]
             ang_vel_yaw = [-1.0, 1.0]
 
-    class control( LeggedRobotCfg.control ):
+    class init_state(LeggedRobotCfg.init_state):
+        pos = (0.0, 0.0, 0.35) # x,y,z [m]
+        default_joint_angles = { # = target angles [rad] when action = 0.0
+            'FL_hip_joint': 0.1,   # [rad]
+            'RL_hip_joint': 0.1,   # [rad]
+            'FR_hip_joint': -0.1 ,  # [rad]
+            'RR_hip_joint': -0.1,   # [rad]
+
+            'FL_thigh_joint': 0.8,     # [rad]
+            'RL_thigh_joint': 1.0,   # [rad]
+            'FR_thigh_joint': 0.8,     # [rad]
+            'RR_thigh_joint': 1.0,   # [rad]
+
+            'FL_calf_joint': -1.5,   # [rad]
+            'RL_calf_joint': -1.5,    # [rad]
+            'FR_calf_joint': -1.5,  # [rad]
+            'RR_calf_joint': -1.5,    # [rad]
+        }
+
+    class control(LeggedRobotCfg.control):
         # PD Drive parameters:
         control_type = 'P'
-        stiffness = {
-            "FL_hip_joint": 20.0,   # [N*m/rad]
-            "RL_hip_joint": 20.0,  
-            "FR_hip_joint": 20.0,  
-            "RR_hip_joint": 20.0,   
-            "FL_thigh_joint": 20.0,    
-            "RL_thigh_joint": 20.0,  
-            "FR_thigh_joint": 20.0,    
-            "RR_thigh_joint": 20.0,  
-            "FL_calf_joint": 20.0,  
-            "RL_calf_joint": 20.0,   
-            "FR_calf_joint": 20.0, 
-            "RR_calf_joint": 20.0,   
-        }
-        damping = {
-            "FL_hip_joint": 0.12 * np.sqrt(20.0),   # [N*m*s/rad],
-            "RL_hip_joint": 0.12 * np.sqrt(20.0),        
-            "FR_hip_joint": 0.12 * np.sqrt(20.0),        
-            "RR_hip_joint": 0.12 * np.sqrt(20.0),
-            "FL_thigh_joint": 0.12 * np.sqrt(20.0),
-            "RL_thigh_joint": 0.12 * np.sqrt(20.0),
-            "FR_thigh_joint": 0.12 * np.sqrt(20.0),  
-            "RR_thigh_joint": 0.12 * np.sqrt(20.0),
-            "FL_calf_joint": 0.12 * np.sqrt(20.0),
-            "RL_calf_joint": 0.12 * np.sqrt(20.0),
-            "FR_calf_joint": 0.12 * np.sqrt(20.0),
-            "RR_calf_joint": 0.12 * np.sqrt(20.0),
-        }
-        dof_vel_limits = {
-            "FL_hip_joint": 30.1,   # [rad/s]
-            "RL_hip_joint": 30.1,
-            "FR_hip_joint": 30.1,
-            "RR_hip_joint": 30.1,
-            "FL_thigh_joint": 30.1,
-            "RL_thigh_joint": 30.1,
-            "FR_thigh_joint": 30.1,
-            "RR_thigh_joint": 30.1,
-            "FL_calf_joint": 20.07,
-            "RL_calf_joint": 20.07,
-            "FR_calf_joint": 20.07,
-            "RR_calf_joint": 20.07,
-        }
+        stiffness = 20.0  # Nm/rad
+        damping = 0.12 * np.sqrt(stiffness)  # Nm s/rad
         # action scale: target angle = actionScale * action + defaultAngle
         action_scale = 0.2
         # decimation: Number of control action updates @ sim DT per policy DT
-        decimation = 4 
+        decimation = 4
 
-    class asset( LeggedRobotCfg.asset ):
+    class asset(LeggedRobotCfg.asset):
         robot_file = "go2.urdf"
         name = "go2"
-        robot_name = "go2" 
+        robot_name = "go2"
         file_format = "urdf"
         foot_link_names = ["FL_foot", "RL_foot", "FR_foot", "RR_foot"]
         contact_height = 0.025
@@ -146,7 +102,7 @@ class GO2Cfg( LeggedRobotCfg ):
         kp_scale_range = [0.75, 1.25]
 
         randomize_kd = True
-        kd_scale_range = [0.75, 1.25] 
+        kd_scale_range = [0.75, 1.25]
 
         randomize_action_delay = True
         action_delay_steps_range = [0, 1]
@@ -157,12 +113,12 @@ class GO2Cfg( LeggedRobotCfg ):
         # base reward hyperparameters
         soft_dof_pos_limit = 0.9
         base_height_target = 0.32
-        tracking_sigma = 0.25 
+        tracking_sigma = 0.25
         soft_dof_vel_limit = 1.0
         soft_torque_limit = 0.9
-        contact_force_threshold = 8.0 # [Nm]
+        contact_force_threshold = 8.0 # [N]
 
-        # dodo-specific reward hyperparameters
+        # Swing-foot clearance
         clearance_target = 0.03 # m, target foot clearance during swing phase
         clearance_sigma = 0.015
 
@@ -195,28 +151,14 @@ class GO2Cfg( LeggedRobotCfg ):
             stand_still = 0.5
             feet_slide = -0.15
 
-            # --- go2-specific rewards from DodoEnv ---
+            # --- swing-foot clearance and survival ---
             foot_swing_clearance = 0.2
             survive = 0.05
-
-            # keep unsupported / unused base reward names disabled
-            collision = 0.0
-            feet_stumble = 0.0
 
     class termination(LeggedRobotCfg.termination):
         base_height_threshold = 0.22
         roll_threshold = 35.0 * np.pi / 180.0
         pitch_threshold = 35.0 * np.pi / 180.0
-
-    class normalization(LeggedRobotCfg.normalization):
-        class obs_scales(LeggedRobotCfg.normalization.obs_scales):
-            lin_vel = 1.0 
-            ang_vel = 1.0 
-            dof_pos = 1.0 
-            dof_vel = 1.0 
-
-        clip_observations = 100.0
-        clip_actions = 10.0
 
     class noise(LeggedRobotCfg.noise):
         add_noise = True
@@ -229,63 +171,13 @@ class GO2Cfg( LeggedRobotCfg ):
             ang_vel = 0.15
             gravity = 0.05
 
-    class sim(LeggedRobotCfg.sim):
-        dt = 0.005
-        substeps = 1
-        gravity = (0.0, 0.0, -9.81)
-        up_axis = 1
-        enable_collision = True
-        enable_joint_limit = True
-        enable_self_collision = False 
 
-  
 class GO2CfgPPO(LeggedRobotCfgPPO):
-    seed = 1
-
-    class actor(LeggedRobotCfgPPO.actor):
-        class_name = "MLPModel"
-        hidden_dims = [512, 256, 128]
-        activation = "elu"
-        obs_normalization = True
-        distribution_cfg = {
-            "class_name": "GaussianDistribution",
-            "init_std": 0.75,
-            "std_type": "scalar",
-        }
-
-    class critic(LeggedRobotCfgPPO.critic):
-        class_name = "MLPModel"
-        hidden_dims = [512, 256, 128]
-        activation = "elu"
-        obs_normalization = True
-
-    class algorithm(LeggedRobotCfgPPO.algorithm): 
-        class_name = "PPO"
-        value_loss_coef = 1.0
-        use_clipped_value_loss = True
-        clip_param = 0.2
-        entropy_coef = 0.01
-        num_learning_epochs = 5
+    class algorithm(LeggedRobotCfgPPO.algorithm):
         num_mini_batches = 8
-        learning_rate = 8.0e-4
-        schedule = "adaptive"
-        gamma = 0.99
-        lam = 0.95
-        desired_kl = 0.01
-        max_grad_norm = 1.0
 
     class runner(LeggedRobotCfgPPO.runner):
         num_steps_per_env = 48
         max_iterations = 2000
-
-        save_interval = 50
         experiment_name = "go2"
-        run_name = ""
-
-        resume = False
-        load_run = -1
-        checkpoint = -1
-
-        # wandb logging
-        log_wandb = True
-        wandb_project = "dodo-birdlike-gait"
+        wandb_project = "go2-walking"

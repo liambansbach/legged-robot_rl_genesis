@@ -12,7 +12,7 @@ from .helpers import (
 from .task_registry import task_registry
 
 # math utils
-from .math import *
+from .math import gs_rand_float
 
 # urdf
 from .urdf_reader import URDFReader

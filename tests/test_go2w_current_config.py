@@ -24,7 +24,7 @@ def resolved():
         args = get_args()
     cfg, train = task_registry.get_cfgs('go2w')
     with patch('torch.load', side_effect=AssertionError('No checkpoint loading')):
-        update_cfg_from_args(cfg, train, args)
+        cfg, train = update_cfg_from_args(cfg, train, args)
         validate_training(args, cfg, train)
     return cfg, train, args
 
@@ -120,6 +120,13 @@ class CurrentConfig(unittest.TestCase):
         saved = dict(env_cfg=class_to_dict(cfg), train_cfg=class_to_dict(train))
         old = saved['env_cfg']
         old['config_version'] = 4
+        old['env']['num_privileged_obs'] = 65
+        old.pop('physics_state_version')
+        old['noise'].pop('velocity_input_error')
+        old['noise']['noise_scales'].update(lin_vel=.05, ang_vel=.08, gravity=.02)
+        old['rewards']['recovery'].pop('moving_catch_cost')
+        for field in ('wavelength_range_m', 'relief_rms_m', 'spawn_jitter_fraction'):
+            old['terrain'].pop(field, None)
         old['init_state'].update(joint_position_noise=0., joint_velocity_noise=0.)
         old['domain_rand']['friction_range'] = [.6, 1.2]
         old['terrain'].pop('patch_size_m', None)
@@ -190,6 +197,7 @@ class CurrentConfig(unittest.TestCase):
         env.phase = torch.zeros(3)
         env.add_noise = False
         env.reference_pose_scales = torch.tensor([.08, .12, .12] * 4)
+        env._recovery_critic_features = lambda: torch.zeros(3, 9)
         env.compute_observations()
         self.assertEqual(env.obs_buf.shape, (3, 58))
         torch.testing.assert_close(env.obs_buf[:, 12:24], observed_error)
@@ -219,9 +227,9 @@ class CurrentConfig(unittest.TestCase):
         self.assertTrue((residual[:, wheels] == 0.).all())
         hips = residual[:, env.hip_indices]
         self.assertTrue((hips[kind > 0].sign() == torch.tensor([1, -1, 1, -1])).all())
-        self.assertTrue((hips[kind == 1, :2].abs() < .08).all())
-        self.assertTrue((hips[kind == 1, 2:].abs() > .09).all())
-        self.assertTrue((hips[kind == 1].abs() < .18).all())
+        self.assertTrue((hips[kind == 1, :2].abs() <= .08).all())
+        self.assertTrue((hips[kind == 1, 2:].abs() >= .09).all())
+        self.assertTrue((hips[kind == 1].abs() <= .18).all())
         self.assertTrue(((hips[kind == 2].abs() >= .20).sum(1) == 1).all())
         self.assertTrue((hips.abs() <= .30).all())
         # All eight flexion residuals must belong to one source, including the side-specific thigh signs.
@@ -384,7 +392,7 @@ class CurrentConfig(unittest.TestCase):
             self.assertIsNone(getattr(train.runner, key))
         self.assertEqual((cfg.env.num_envs, train.runner.num_steps_per_env, train.runner.max_iterations), (4096, 64, 2000))
         self.assertEqual((train.algorithm.schedule, train.algorithm.learning_rate, train.algorithm.gamma,
-                          train.algorithm.lam, train.algorithm.entropy_coef), ('fixed', 3e-4, .995, .95, .003))
+                          train.algorithm.lam, train.algorithm.entropy_coef), ('fixed', 1e-4, .995, .95, .003))
         self.assertEqual(train.actor.distribution_cfg['init_std'], .4)
         self.assertEqual(train.actor.distribution_cfg['std_range'], [.1, .7])
 

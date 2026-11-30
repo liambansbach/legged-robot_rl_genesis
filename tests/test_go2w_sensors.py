@@ -45,6 +45,64 @@ class SensorTests(unittest.TestCase):
         torch.testing.assert_close(moving[:, :3], common[:, :3])
         torch.testing.assert_close(moving[:, 40:], common[:, 40:])
 
+    def test_velocity_noise_is_cached_selective_and_excluded_from_labels_and_critic(self):
+        from pathlib import Path
+        from robot_gym.envs.go2w.sensors import QuietSensors
+        from robot_gym.utils.velocity_estimator import SensorHistory, default_config
+        from test_go2w_current_config import sampler_fixture
+
+        torch.manual_seed(29)
+        env = sampler_fixture(128)
+        env.num_obs, env.num_actions, env.common_step_counter = 58, 16, 0
+        env.joint_names = env.cfg.asset.joint_names
+        env.leg_action_indices = [i for i, name in enumerate(env.joint_names) if '_foot_' not in name]
+        env.obs_scales = env.cfg.normalization.obs_scales
+        env.commands_scale = torch.ones(3)
+        env.base_lin_vel = torch.randn(env.num_envs, 3)
+        env.base_ang_vel = torch.zeros_like(env.base_lin_vel)
+        env.projected_gravity = torch.tensor([0., 0., -1.]).expand(env.num_envs, 3)
+        env.dof_pos = env.dof_vel = env.default_dof_pos = env.actions = torch.zeros(env.num_envs, 16)
+        env.phase = torch.zeros(env.num_envs)
+        env.add_noise = True
+        env.noise_scale_vec = torch.zeros(58)
+        env._recovery_critic_features = lambda: torch.zeros(env.num_envs, 9)
+        cfg = env.cfg.noise
+        path = Path(URDFReader(MEASURED_URDF).robot_file_path_absolute).parent.parent / cfg.quiet_trace
+        sensor = env.quiet_sensors = QuietSensors(path, env.joint_names, env.num_envs, 'cpu', cfg.velocity_input_error)
+        self.assertTrue((sensor.bias_limit > sensor.noise_limit).all())
+        env.sensor_history = SensorHistory(env.num_envs, env.velocity_estimator_spec(), default_config(), 'cpu')
+        sensor.reset(env.all_env_ids, 0)
+        env.compute_observations()
+        truth = env.base_lin_vel.clone()
+        bias, first = sensor.velocity_bias.clone(), env.obs_buf[:, :3].clone()
+        self.assertTrue(((first-truth).abs() <= sensor.bias_limit + sensor.noise_limit).all())
+        self.assertGreater(float((first-truth).square().mean()), 1e-5)
+        rng = torch.get_rng_state()
+        env.commands[:, 0] = 1.
+        env.compute_observations()
+        torch.testing.assert_close(torch.get_rng_state(), rng)
+        torch.testing.assert_close(first, env.obs_buf[:, :3], rtol=0., atol=0.)
+        torch.testing.assert_close(env.sensor_history.history[:, -1], env.obs_buf[:, 3:])
+        ids = torch.arange(5)
+        sensor.reset(ids, 0)
+        env.sensor_history.reset(ids)
+        env.compute_observations()
+        torch.testing.assert_close(first[5:], env.obs_buf[5:, :3], rtol=0., atol=0.)
+        torch.testing.assert_close(bias[5:], sensor.velocity_bias[5:])
+        self.assertFalse(torch.equal(first[:5], env.obs_buf[:5, :3]))
+        for tick in (1, 2):
+            env.common_step_counter = tick
+            env.compute_observations()
+            error = env.obs_buf[:, :3] - truth
+            torch.testing.assert_close(sensor.velocity_bias + sensor.velocity_noise * sensor.noise_limit, error)
+            torch.testing.assert_close(env.privileged_obs_buf[:, :3], truth)
+            torch.testing.assert_close(env.velocity_target, truth)
+            torch.testing.assert_close(env.base_lin_vel, truth)
+        env.add_noise = False
+        env.common_step_counter += 1
+        env.compute_observations()
+        torch.testing.assert_close(env.obs_buf[:, :3], truth)
+
     def test_braking_recovery_and_drift_have_disjoint_distances(self):
         from robot_gym.envs.go2w.evaluation.recovery import stand_paths
         pos = np.column_stack((np.arange(9), np.zeros(9)))

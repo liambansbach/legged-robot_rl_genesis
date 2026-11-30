@@ -1,11 +1,6 @@
 # Adding a task and an optional velocity estimator
 
-## Another robot
-
-1. Place the URDF and its referenced meshes under `ressources/robots/<robot>/`. Use the URDF joint names for the reference pose, gains, action scales and actuator types. Set the base and foot/contact links appropriate to this model. The loader resolves asset paths and reads movable joints. Verify their order and the foot links against the model.
-2. Create an environment and configs under `robot_gym/envs/<robot>/`. Use `LeggedRobot` for stepping, selective resets, command ownership and the canonical observations. Define the asset, spawn pose, joint/control parameters, observation and action dimensions, episode settings, rewards and PPO config. Implement task-specific rewards or geometry in the task environment. [Dodo example](../robot_gym/envs/dodo/dodo_config.py)
-3. Import and register the task with `task_registry.register("my_robot", MyEnv, MyCfg(), MyCfgPPO())`. The registered name becomes the `--task` argument for train and play. [Registration](../robot_gym/envs/__init__.py)
-4. Train with `python -m robot_gym.scripts.train --task my_robot --headless`. Replay with `python -m robot_gym.scripts.play --task my_robot --load_run RUN --checkpoint N`, replacing `RUN` with the absolute saved directory and `N` with a saved checkpoint number. Keyboard replay uses the configured asymmetric vx, vy and yaw limits. [Quickstart](../README.md)
+Register the robot and check its joint order before enabling an estimator. [Add a robot](../README.md#add-a-robot)
 
 ## Estimator inputs
 

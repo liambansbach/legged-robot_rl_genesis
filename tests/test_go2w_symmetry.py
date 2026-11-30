@@ -96,8 +96,18 @@ class SymmetryTests(unittest.TestCase):
         env.command_resampling_enabled = True
         env.straight_reference = StraightMotionReference(1, "cpu", self.cfg.straight_motion)
         env.add_noise = False
+        env._recovery_critic_features = lambda: torch.arange(9).expand(1, -1) / 8
+        env.num_privileged_obs = self.cfg.env.num_privileged_obs
         env.compute_observations()
-        obs = TensorDict({"policy": env.obs_buf}, batch_size=[1])
+        obs = TensorDict({"policy": env.obs_buf, "critic": env.privileged_obs_buf}, batch_size=[1])
+        # A noisy actor speed and clean critic velocity reflect independently.
+        obs["policy"] = obs["policy"].clone()
+        obs["policy"][0, :3] += .01
+        critic = mirror_observations(env, obs)["critic"]
+        torch.testing.assert_close(critic[:, :3], env.base_lin_vel * torch.tensor([1, -1, 1]))
+        torch.testing.assert_close(critic[:, 65:], env._recovery_critic_features())
+        torch.testing.assert_close(mirror_observations(env, mirror_observations(env, obs)), obs)
+        obs["policy"][:, :3] = env.base_lin_vel
         mirrored = mirror_observations(env, obs)["policy"]
         torch.testing.assert_close(
             mirrored[:, :12],

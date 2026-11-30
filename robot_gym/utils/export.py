@@ -3,7 +3,6 @@
 import json
 import hashlib
 import importlib.metadata
-import subprocess
 import shutil
 from pathlib import Path
 import torch
@@ -111,6 +110,8 @@ def export_policy(runner, env, path, onnx=False, parity_histories=None):
     if enabled(env.cfg):
         from robot_gym.utils.helpers import class_to_dict
         import numpy as np
+        from robot_gym.utils.diagnostics import source_identity
+        identity = source_identity(Path(__file__).resolve().parents[2])
         combined = deployment_policy(runner, env)
         spec = env.velocity_estimator_spec()
         live = set(spec["live_feature_indices"])
@@ -156,10 +157,8 @@ def export_policy(runner, env, path, onnx=False, parity_histories=None):
             estimator_tensor_sha256=tensor_hash(runner.alg.estimator.state_dict()),
             stage_counters=runner.alg.stage_counts,
             runtime={name: importlib.metadata.version(name) for name in ('torch', 'genesis-world', 'rsl-rl-lib')},
-            source_head=subprocess.run(['git', 'rev-parse', 'HEAD'], text=True, capture_output=True,
-                                       stdin=subprocess.DEVNULL, check=True).stdout.strip(),
-            source_dirty=bool(subprocess.run(['git', 'status', '--porcelain'], text=True, capture_output=True,
-                                            stdin=subprocess.DEVNULL, check=True).stdout.strip()),
+            source_head=identity['head'],
+            source_dirty=None if identity['status'] is None else bool(identity['status']),
             validation_status="simulation/export screen only; no demonstrated sim2real")
         velocity = contract.setdefault('velocity', {})
         velocity.update(source='learned from measured history', target=spec['target'],

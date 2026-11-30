@@ -1,19 +1,4 @@
-"""Go2-W nominal deployment dynamics and explicit inference sensitivity cases."""
-
-def select_transfer_dynamics(cfg, args):
-    """Logged inference overrides, applied only after saved-config validation."""
-    selection = getattr(args, "transfer_armature", None)
-    delay = getattr(args, "transfer_delay", None)
-    cfg.domain_rand.randomize_armature = False
-    cfg.phase_guidance["randomize_reset"] = False
-    if getattr(cfg.init_state, 'stand_reset', None) and getattr(args, 'eval_mode', '') != 'recovery_screen':
-        cfg.init_state.stand_reset['probabilities'] = [1., 0., 0.]
-        cfg.terrain.mode = 'plane'
-    cfg.control.armature_override = None if selection in (None, "nominal") else cfg.domain_rand.armature_range[0 if selection == "low" else 1]
-    if delay is not None:
-        cfg.domain_rand.randomize_action_delay = True
-        cfg.domain_rand.action_delay_steps_range = [delay, delay]
-
+"""Go2-W deployment contract for inference and export."""
 
 def transfer_contract(env):
     from robot_gym.utils.diagnostics import sha256

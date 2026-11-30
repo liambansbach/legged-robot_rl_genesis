@@ -44,6 +44,17 @@ class ReplayTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "--terrain plane"):
             configure_play(cfg, args)
 
+    def test_walking_velocity_limits_match_the_published_models(self):
+        from robot_gym.utils.urdf_reader import URDFReader
+        root = Path(__file__).resolve().parents[1] / "ressources/pretrained"
+        for task in ("go2", "dodo"):
+            cfg, _ = task_registry.get_cfgs(task)
+            with self.subTest(task=task):
+                saved = yaml.safe_load((root / task / f"{task}_walking/config.yaml").read_text())
+                self.assertIsNone(cfg.control.dof_vel_limits)
+                self.assertEqual(URDFReader(cfg.asset.robot_file).velocity_limits(),
+                                 saved["env_cfg"]["control"]["dof_vel_limits"])
+
     def test_runs_own_their_mutable_settings(self):
         for task in ("dodo", "go2", "go2w"):
             with self.subTest(task=task):
@@ -63,7 +74,7 @@ class ReplayTests(unittest.TestCase):
                 args = arguments(task, folder, "--resume", "--checkpoint", "1499",
                                  "--num_envs", "2", "--max_iterations", "1", "--run_name", "continued")
                 cfg, train = task_registry.get_cfgs(task)
-                update_cfg_from_args(cfg, train, args)
+                cfg, train = update_cfg_from_args(cfg, train, args)
                 self.assertEqual(cfg.asset.robot_file, saved["env_cfg"]["asset"]["robot_file"])
                 self.assertEqual(cfg.control.stiffness, saved["env_cfg"]["control"]["stiffness"])
                 self.assertEqual(class_to_dict(cfg.rewards.scales), saved["env_cfg"]["rewards"]["scales"])
@@ -187,7 +198,7 @@ class ReplayTests(unittest.TestCase):
                 task_registry.make_alg_runner(env, train_cfg=train, args=args, save_config=False)
             build_runner.assert_not_called()
 
-    def test_export_copies_explicit_reference_config(self):
+    def test_export_copies_resolved_checkpoint_config(self):
         import json
         from robot_gym.utils.diagnostics import sha256
         from robot_gym.utils.export import export_policy
@@ -196,8 +207,8 @@ class ReplayTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             folder = Path(tmp)
             (folder / "model_1.pt").touch()
-            (folder / "config.yaml").write_text("unrelated: true")
-            args = arguments("go2w", folder, "--checkpoint", "1", "--reference_config", str(source))
+            (folder / "config.yaml").write_bytes(source.read_bytes())
+            args = arguments("go2w", folder, "--checkpoint", "1")
             cfg, train, _ = task_registry.resolve_replay(args)
             n = cfg.env.num_actions
             env = Mock(cfg=cfg, num_obs=cfg.env.num_observations, num_actions=n,
@@ -207,7 +218,7 @@ class ReplayTests(unittest.TestCase):
             env.export_metadata.return_value = {}
             with patch("robot_gym.utils.task_registry.OnPolicyRunner"):
                 runner, _ = task_registry.make_alg_runner(env, train_cfg=train, args=args, save_config=False)
-            self.assertEqual(Path(runner.source_config_path), source)
+            self.assertEqual(Path(runner.source_config_path), folder / "config.yaml")
             runner.alg.get_policy.return_value.as_jit.return_value = torch.nn.Linear(env.num_obs, n)
             with patch("robot_gym.utils.diagnostics.joint_dynamics", return_value={}):
                 export_policy(runner, env, folder / "export")
@@ -219,7 +230,6 @@ class ReplayTests(unittest.TestCase):
         from robot_gym.scripts.play import should_export_policy
         self.assertFalse(should_export_policy(arguments("dodo", "unused")))
         self.assertTrue(should_export_policy(arguments("dodo", "unused", "--export")))
-        self.assertFalse(should_export_policy(arguments("go2w", "unused", "--no_export")))
 
     def test_play_refreshes_first_observation_after_task_state_load(self):
         from robot_gym.scripts.play import play

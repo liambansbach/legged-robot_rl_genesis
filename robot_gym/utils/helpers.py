@@ -5,7 +5,6 @@ import torch
 import numpy as np
 import random
 import argparse
-import copy
 
 def class_to_dict(obj) -> dict:
     if not  hasattr(obj,"__dict__"):
@@ -111,27 +110,34 @@ def get_load_path(root, load_run=-1, checkpoint=-1):
 
     return load_path
 
-def update_cfg_from_args(env_cfg, cfg_train, args):
+def update_cfg_from_args(env_cfg, cfg_train, args, *, replay=False):
+    """Return the effective config pair. Resume uses the exact saved objects and schema."""
     from robot_gym.utils.task_registry import task_registry
     if env_cfg is not None and env_cfg.asset.name != task_registry.env_cfgs[args.task].asset.name:
         raise ValueError(f"Configuration asset {env_cfg.asset.name!r} conflicts with task {args.task!r}")
     task = task_registry.get_task_class(args.task)
-    task.configure(env_cfg, cfg_train, args)
-    if args.resume and not getattr(args, "_replay_restored", False):
-        # The environment and runner can be constructed separately. Pin their inputs
-        # to one saved run even when --load_run or --checkpoint selects the latest.
-        if not hasattr(args, "_resume_config"):
-            saved_env, saved_train, checkpoint = task_registry.load_saved_run(args, replay=False)
-            task.prepare_resume(saved_env, saved_train, checkpoint, args)
-            args.resolved_checkpoint = str(checkpoint)
-            args._resume_config = saved_env, saved_train
-        for current, saved in zip((env_cfg, cfg_train), args._resume_config):
-            if current is not None:
-                vars(current).update(copy.deepcopy(vars(saved)))
+    if args.resume and not replay:
+        if getattr(args, "init_stage_from", None):
+            raise ValueError("--init_stage_from starts a separate truth-input training run")
+        saved_env, saved_train, checkpoint = task_registry.load_saved_run(args, replay=False)
+        args.resolved_checkpoint = str(checkpoint)
+        # A current config class can expose new class defaults even after its
+        # instance dictionary is replaced. Keep the saved object's exact fields.
+        if env_cfg is not None:
+            env_cfg = saved_env
+        if cfg_train is not None:
+            cfg_train = saved_train
+    if not replay:
+        task.configure(env_cfg, cfg_train, args)
     from robot_gym.utils.velocity_estimator import configure
     configure(env_cfg, args, cfg_train)
-    if env_cfg is not None and args.num_envs is not None:
-        env_cfg.env.num_envs = args.num_envs
+    if env_cfg is not None:
+        if args.num_envs is not None:
+            env_cfg.env.num_envs = args.num_envs
+        if args.seed is not None:
+            env_cfg.seed = args.seed
+        if args.training_diagnostics:
+            env_cfg.env.record_command_families = True
     if cfg_train is not None:
         if args.seed is not None:
             cfg_train.seed = args.seed
@@ -175,8 +181,6 @@ def get_args(*, play=False):
         {"name": "--onnx", "action": "store_true", "help": "Also export ONNX and validate recorded histories with ONNX Runtime"},
         {"name": "--parity_histories", "help": "Screen NPZ containing recorded histories for ONNX parity"},
         {"name": "--export_dir", "help": "Optional fresh export directory; existing exports are never overwritten"},
-        {"name": "--frozen_checkpoint", "help": "Full frozen actor+estimator checkpoint; selects the three-way review panel"},
-        {"name": "--no_export", "action": "store_true", "help": "Compatibility: keep replay export disabled (the default)"},
         {"name": "--training_diagnostics", "action": "store_true", "help": "Opt-in RSL-RL and unclipped reward JSONL diagnostics"},
         {"name": "--output", "default": "evaluation", "help": "Evaluation output directory"},
         {"name": "--logger", "choices": ["tensorboard", "wandb"], "help": "Override training logger"},
@@ -209,7 +213,9 @@ def get_args(*, play=False):
     selection = argparse.ArgumentParser(add_help=False)
     selection.add_argument("--task", default="dodo")
     task_name = selection.parse_known_args()[0].task
-    task_registry.get_task_class(task_name).add_arguments(parser)
+    add_task_arguments = getattr(task_registry.get_task_class(task_name), "add_arguments", None)
+    if add_task_arguments:
+        add_task_arguments(parser)
     args = parser.parse_args()
     args._steps_explicit = args.steps is not None
     if args.steps is None:
@@ -218,8 +224,6 @@ def get_args(*, play=False):
         parser.error("--steps must be positive")
     if args.episode_length_s is not None and (not np.isfinite(args.episode_length_s) or args.episode_length_s <= 0):
         parser.error("--episode_length_s must be finite and positive")
-    if args.export and args.no_export:
-        parser.error("--export and --no_export conflict")
     if args.onnx and not args.export:
         parser.error("--onnx requires --export")
     if args.estimator_init and (not args.resume or args.estimator_stage == 'finetune'):

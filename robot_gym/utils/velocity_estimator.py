@@ -111,14 +111,14 @@ class SensorHistory:
         advance = torch.ones_like(fresh) if boundary else fresh
         if bool(advance.any()):
             acquire = fresh | (advance & (self.age.remainder(self.cfg["sensor_hold_steps"]) == 0))
-            scale = noise_scale.index_select(0, self.indices)
-            # No random draws on repeated getters, command changes or checkpoint loads.
-            if torch.any(scale != 0):
-                if self.cfg["sensor_bias_fraction"]:
-                    self.bias[fresh] = (2 * torch.rand_like(frame[fresh]) - 1) * scale * self.cfg["sensor_bias_fraction"]
-                measured = frame[acquire] + (2 * torch.rand_like(frame[acquire]) - 1) * scale + self.bias[acquire]
-            else:
-                measured = frame[acquire]
+            measured = frame[acquire]
+            # Premeasured frames (or noise-free replay) need only the sampler and history.
+            if noise_scale is not None:
+                scale = noise_scale.index_select(0, self.indices)
+                if torch.any(scale != 0):
+                    if self.cfg["sensor_bias_fraction"]:
+                        self.bias[fresh] = (2 * torch.rand_like(frame[fresh]) - 1) * scale * self.cfg["sensor_bias_fraction"]
+                    measured = measured + (2 * torch.rand_like(measured) - 1) * scale + self.bias[acquire]
             self.held[acquire] = measured
             self.delay[advance] = torch.cat((self.delay[advance, 1:], self.held[advance, None]), dim=1)
             self.delay[fresh] = self.held[fresh, None]
