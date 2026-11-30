@@ -149,6 +149,8 @@ class TaskRegistry:
         return env_cfg, train_cfg, checkpoint
 
     def resolve_replay(self, args):
+        if getattr(args, "init_stage_from", None):
+            raise ValueError("--init_stage_from is training-only; replay loads a saved run")
         if getattr(args, "estimator_init", False):
             raise ValueError("--estimator_init is training-only; replay requires saved estimator weights")
         env_cfg, train_cfg, checkpoint = self.load_saved_run(args, replay=True)
@@ -319,7 +321,8 @@ class TaskRegistry:
         env.setup_runner(runner)
         if resume_path is not None:
             print(f"Loading model from: {resume_path}")
-            runner.load(resume_path, load_cfg=train_cfg.runner.checkpoint_load_cfg if save_config else None)
+            runner.load(resume_path, load_cfg=train_cfg.runner.checkpoint_load_cfg if save_config else None,
+                        map_location=args.rl_device)
             # Task-state loading may change commands/curriculum; never issue the first
             # action from a TensorDict captured before loading.
             env.compute_observations()

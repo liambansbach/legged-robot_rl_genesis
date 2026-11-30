@@ -44,6 +44,89 @@ URDF = Path(ROBOT_GYM_ROOT_DIR) / "ressources/robots/go2w/urdf/go2w_reference_or
 
 class DiagnosticsTests(unittest.TestCase):
 
+    def test_triangle_height_and_slope_relative_wheel_clearance(self):
+        from robot_gym.utils.terrain import heightfield_surface
+        # A noncoplanar cell distinguishes both collision triangles from bilinear interpolation.
+        xy = torch.tensor([[2.2, 3.3], [2.8, 3.7]])
+        origin = torch.tensor([2., 3., 1.])
+        heights = torch.tensor([[0., 0.], [0., 1.]])
+        z, normals = heightfield_surface(xy, heights, origin, 1.)
+        torch.testing.assert_close(z, torch.tensor([1., 1.5]))
+        torch.testing.assert_close(normals[1], torch.tensor([-1., -1., 1.]) / np.sqrt(3.))
+        normal = torch.tensor([0., -.6, .8])
+        def slope(xy):
+            return .75 * xy[..., 1], normal.expand(*xy.shape[:-1], 3)
+        p = torch.tensor([[0., 2., 1.7]])
+        q = torch.tensor([[1., 0., 0., 0.]])
+        geometry = torch.zeros(3), torch.tensor([0., 1., 0.]), .1, .02
+        gap = cylinder_clearance(p, q, *geometry, surface=slope)
+        torch.testing.assert_close(gap, torch.tensor([.2*.8 - .1*.8 - .02*.6]))
+        torch.testing.assert_close(cylinder_clearance(p, q, *geometry, surface=slope, vertical=True), gap / .8)
+
+    def test_mild_terrain_samples_all_signed_patches_on_actual_grid(self):
+        from robot_gym.utils.terrain import mild_heightfield, heightfield_surface, MILD_STARTS
+        cfg = GO2WCfg().terrain
+        heights, origin = mild_heightfield(cfg)
+        xy = torch.tensor(tuple(MILD_STARTS.values()), dtype=torch.float32)
+        h, normal = heightfield_surface(xy, torch.tensor(heights), torch.tensor(origin), cfg.horizontal_scale)
+        gradients = -normal[:, :2] / normal[:, 2:]
+        torch.testing.assert_close(gradients[0], torch.zeros(2))
+        self.assertLessEqual(h[1].abs(), cfg.relief_m)
+        expected = torch.tensor([[1., 0.], [-1., 0.], [0., 1.], [0., -1.]]) * np.tan(np.deg2rad(4))
+        torch.testing.assert_close(gradients[2:], expected)
+
+    def test_selective_terrain_sampler_uses_configured_reset_fractions(self):
+        from robot_gym.envs.base.legged_robot import LeggedRobot
+        from robot_gym.utils.terrain import MILD_STARTS
+        env = LeggedRobot.__new__(LeggedRobot)
+        env.cfg, env.device = GO2WCfg(), "cpu"
+        env.sim = Mock()
+        env.sim.add_entity.return_value = SimpleNamespace(terrain_hf=np.zeros((2, 2), np.float32),
+                                                          terrain_scale=[.8, 1.])
+        env.num_envs = 12001
+        with patch.object(gs.morphs, "Terrain", SimpleNamespace), patch.object(gs.materials, "Rigid", SimpleNamespace):
+            env._create_ground_plane()
+        env.robot = Mock(n_dofs=6)
+        env.num_dof, env.joint_dof_idx = 0, []
+        env.terrain_kind[0] = 5
+        ids = torch.arange(1, env.num_envs)
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(7)
+            env._reset_root_states(ids)
+        self.assertEqual(env.terrain_kind[0], 5)
+        sampled = env.terrain_kind[ids].clamp(max=2).bincount() / len(ids)
+        torch.testing.assert_close(sampled, torch.tensor([.8, .1, .1]), atol=.012, rtol=0.)
+        pos = env.robot.set_pos.call_args.args[0]
+        starts = torch.tensor(tuple(MILD_STARTS.values())).float()
+        torch.testing.assert_close(pos[:, :2], starts[env.terrain_kind[ids]])
+        torch.testing.assert_close(env.robot.set_pos.call_args.kwargs['envs_idx'], ids)
+        env.cfg.terrain.reset_patch = "right_high"
+        with patch.object(gs.morphs, "Terrain", SimpleNamespace), patch.object(gs.materials, "Rigid", SimpleNamespace):
+            env._create_ground_plane()
+        for _ in range(2):
+            env._reset_root_states(ids[:2])
+            torch.testing.assert_close(env.robot.set_pos.call_args.args[0][:, :2], starts[-1].expand(2, -1))
+
+    def test_scrub_uses_loaded_material_point_in_world_frame(self):
+        from robot_gym.utils.diagnostics import contact_lateral_speed
+        origin = torch.tensor([[[1., 2., .1]]])
+        spin = torch.tensor([[[2., 0., 0.]]])
+        axle = torch.tensor([[[0., 1., 0.]]])
+        contacts = dict(link_a=torch.tensor([[7, 7]]), link_b=torch.tensor([[0, 0]]),
+                        position=torch.tensor([[[1., 2., 0.], [1., 2., -2.]]]),
+                        normal=torch.tensor([[[0., 0., 1.], [0., 0., 1.]]]),
+                        normal_load=torch.tensor([[20., 99.]]), valid_mask=torch.tensor([[True, False]]))
+        velocity = torch.tensor([[[0., -.2, 0.]]])
+        speed = contact_lateral_speed(contacts, [7], origin, velocity, spin, axle)
+        torch.testing.assert_close(speed, torch.zeros(1, 1))
+        speed = contact_lateral_speed(contacts, [7], origin, torch.zeros_like(velocity), spin, axle)
+        torch.testing.assert_close(speed, torch.tensor([[.2]]))
+        # A contact on side B belongs to a different wheel with independent velocity.
+        contacts["link_a"][0, 1], contacts["link_b"][0, 1] = 0, 8
+        contacts["valid_mask"][0, 1] = True
+        speed = contact_lateral_speed(contacts, [7, 8], origin.expand(1, 2, 3),
+            torch.cat((velocity, velocity * 2), dim=1), torch.cat((spin, spin * 0), dim=1), axle.expand(1, 2, 3))
+        torch.testing.assert_close(speed, torch.tensor([[0., .4]]))
 
 
 

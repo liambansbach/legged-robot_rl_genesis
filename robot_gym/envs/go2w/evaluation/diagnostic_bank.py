@@ -194,7 +194,7 @@ def summarize(
             )
             .mean(axis=0)
             .tolist(),
-            "final_height_m": float(data["base_position"][final, i, 2].mean()),
+            "final_height_m": float(data.get("base_clearance", data["base_position"][..., 2])[final, i].mean()),
             "post_stop_absolute_drift": None,
         }
         if transition is not None and not fallen:
@@ -747,7 +747,7 @@ def rolling_phase_observation(observation, commands):
     return observation
 
 
-def rollout_precision(env, policy, schedule, sensor=False, rolling_phase_zero=False):
+def rollout_precision(env, policy, schedule, sensor=False, rolling_phase_zero=False, phase_start=None):
     """Policy-rate tensor capture; terminal rows retained, later rows explicitly invalid."""
     rows, layout = [], {}
     active = torch.ones(env.num_envs, dtype=torch.bool, device=env.device)
@@ -755,6 +755,8 @@ def rollout_precision(env, policy, schedule, sensor=False, rolling_phase_zero=Fa
     step = 0
     with torch.no_grad():
         for phase, (seconds, command) in enumerate(schedule):
+            if phase_start is not None:
+                phase_start(phase)
             for _ in range(round(seconds / env.dt)):
                 env.set_commands(command)
                 env.compute_observations()
@@ -763,6 +765,9 @@ def rollout_precision(env, policy, schedule, sensor=False, rolling_phase_zero=Fa
                     observation = rolling_phase_observation(observation, env.commands)
                 recorded_observation = observation["policy"].clone() if sensor else None
                 raw = policy(observation)
+                estimate_error = None
+                if getattr(env, 'velocity_source', None) == 'estimated':
+                    estimate_error = env.estimated_velocity - observation['velocity_target']
                 finite_policy = torch.isfinite(raw).all(dim=1)
                 # A nonfinite proposal is censored before it can enter the solver.
                 env.step(torch.where(finite_policy[:, None], raw, torch.zeros_like(raw)))
@@ -775,6 +780,11 @@ def rollout_precision(env, policy, schedule, sensor=False, rolling_phase_zero=Fa
                     "reset_buf", "episode_length_buf", "nonfoot_contact_count")}
                 if "wheel_center_lateral_speed" in state:
                     values["wheel_center_lateral_speed"] = state["wheel_center_lateral_speed"]
+                for key in ('recovering', 'wheel_contact_lateral_speed', 'base_clearance'):
+                    if key in state:
+                        values[key] = state[key]
+                if estimate_error is not None:
+                    values['estimator_error_m_s'] = estimate_error
                 for key in ('undesired_self_pair_count', 'nonfoot_ground_link_count'):
                     if key in state:
                         values[key] = state[key]
@@ -893,9 +903,10 @@ def precision_metrics(data, schedule, dt, metadata, initial):
                 p["wheelbase_center_mean_m"] = float((feet[tail, :2, 0].mean(1)-feet[tail, 2:, 0].mean(1)).mean())
                 p["wheel_pair_midpoints_xy_m"] = ((feet[tail][:, [0, 2], :2]+feet[tail][:, [1, 3], :2])/2).mean(0).tolist()
             if "wheel_thigh_dx" in d:
+                height = d.get("base_clearance", d["base_pos"][:, 2])[sl]
                 p["full_phase_posture"] = {
-                    "height_mean_m": float(d["base_pos"][sl, 2].mean()),
-                    "height_min_max_m": [float(d["base_pos"][sl, 2].min()), float(d["base_pos"][sl, 2].max())],
+                    "height_mean_m": float(height.mean()),
+                    "height_min_max_m": [float(height.min()), float(height.max())],
                     "roll_pitch_mean_rad": body_rpy[sl, :2].mean(0).tolist(),
                     "roll_pitch_rms_rad": np.sqrt(np.mean(body_rpy[sl, :2]**2, axis=0)).tolist(),
                     "wheel_thigh_dx_mean_m": d["wheel_thigh_dx"][sl].mean(0).tolist(),

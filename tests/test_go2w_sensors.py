@@ -11,6 +11,52 @@ from robot_gym.utils.urdf_reader import URDFReader
 
 class SensorTests(unittest.TestCase):
 
+    def test_quiet_trace_mapping_history_and_moving_uncertainty(self):
+        from pathlib import Path
+        from robot_gym.envs.go2w.go2w_config import GO2WCfg
+        from robot_gym.envs.go2w.sensors import QuietSensors
+        cfg = GO2WCfg()
+        names = cfg.asset.joint_names
+        path = Path(URDFReader(MEASURED_URDF).robot_file_path_absolute).parent.parent / cfg.noise.quiet_trace
+        sensor = QuietSensors(path, names, 2, 'cpu')
+        # FR is hardware motor 0, FL is motor 3, interleaved wheels start at motor 12.
+        with np.load(path) as trace:
+            median = np.median(trace['incident_dq'], axis=0)
+        np.testing.assert_array_equal(sensor.dq_bias[[0, 3, 4]].numpy(), median[[3, 13, 0]])
+        common = torch.zeros(2, 58)
+        common[:, 8] = -1
+        scale = torch.full((58,), .2)
+        def acquire(tick):
+            return sensor.observe(common, tick, scale, cfg.normalization.obs_scales, 1.)
+        x = acquire(0)
+        torch.testing.assert_close(acquire(0), x)
+        torch.testing.assert_close(acquire(1)[:, 6:9].norm(dim=1), torch.ones(2))
+        sensor.reset([0], 0)
+        torch.testing.assert_close(x[1], acquire(0)[1], rtol=0., atol=0.)
+        quiet = acquire(3)
+        from scipy.signal import detrend
+        with np.load(path) as trace:
+            fl_hip = detrend(trace['incident_q'][:, 3].astype(float))
+        idx = ((sensor.offset + 3) % len(fl_hip)).numpy()
+        np.testing.assert_allclose(quiet[:, 12].numpy(), fl_hip[idx], atol=2e-6)
+        common[:, 24:40] = 2.
+        moving = acquire(3)
+        self.assertGreater(float((moving[:, 12:24]-quiet[:, 12:24]).abs().max()), .001)
+        torch.testing.assert_close(moving[:, :3], common[:, :3])
+        torch.testing.assert_close(moving[:, 40:], common[:, 40:])
+
+    def test_braking_recovery_and_drift_have_disjoint_distances(self):
+        from robot_gym.envs.go2w.evaluation.recovery import stand_paths
+        pos = np.column_stack((np.arange(9), np.zeros(9)))
+        speed = np.zeros((8, 3))
+        speed[:2, 0] = 1.
+        recover = np.array([False, True, True, False, False, False, False, True])
+        paths = stand_paths(pos, speed, np.zeros(8), recover, .1)
+        self.assertEqual(paths['braking_path_m'], 1.)
+        self.assertEqual(paths['later_drift_path_m'], 4.)
+        self.assertEqual(paths['recovery_path_m'], 3.)
+        self.assertEqual(paths['total_path_m'], 8.)
+
     def test_conditioned_clock_and_reflection_preserve_stepping(self):
         from robot_gym.envs.go2w.phase import clock_observation, demand
         phases = torch.tensor([.2,.3,.4,.5,.6])

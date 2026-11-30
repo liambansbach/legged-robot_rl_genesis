@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import genesis as gs
+import torch
 
 from robot_gym.utils.helpers import class_to_dict
 
@@ -30,6 +31,53 @@ class TerrainSpec:
     surface: Any
     subterrain_types: Optional[List[List[str]]] = None
     metadata: Optional[Dict[str, Any]] = None
+
+
+# World coordinates on the shared field. Each Genesis environment has its own robot.
+MILD_STARTS = {
+    "flat": (0, 0), "uneven": (32, 0),
+    "uphill": (56, 0), "downhill": (72, 0),
+    "left_high": (112, -8), "right_high": (112, 8),
+}
+
+
+def mild_heightfield(cfg):
+    """Continuous flat, smooth uneven, and signed longitudinal/transverse ramp patches."""
+    spacing = float(cfg.horizontal_scale)
+    if spacing <= 0 or cfg.relief_m < 0 or not 0 <= cfg.ramp_degrees < 45:
+        raise ValueError("Invalid mild terrain spacing, relief or ramp angle")
+    x = np.arange(-24., 136. + spacing / 2, spacing)[:, None]
+    y = np.arange(-24., 24. + spacing / 2, spacing)[None, :]
+    slope = np.tan(np.deg2rad(cfg.ramp_degrees))
+    # Taper the ends of the uneven strip so every patch joins at the same elevation.
+    taper = np.clip((16 - abs(x - 32)) / 2, 0, 1)
+    height = cfg.relief_m * taper * (.6 * np.sin(1.1*x + .6*y) + .4 * np.cos(.7*x - 1.2*y))
+    height += slope * np.maximum(16 - abs(x - 64), 0)
+    blend = np.sin(np.clip((x - 80) / 24, 0, 1) * np.pi/2)
+    height += slope * blend * (12 - abs(y))
+    return height.astype(np.float32), (-24., -24., 0.)
+
+
+def heightfield_surface(xy, heights, origin, spacing):
+    """Height and unit normal of Genesis' actual collision triangle at each XY.
+
+    The collider divides each cell along (1,0) to (0,1). Edge clamping keeps
+    queries finite during the last step before an out-of-bounds reset.
+    """
+    grid = (xy - origin[:2]) / spacing
+    u = grid[..., 0].clamp(0, heights.shape[0] - 1)
+    v = grid[..., 1].clamp(0, heights.shape[1] - 1)
+    i = u.long().clamp_max(heights.shape[0] - 2)
+    j = v.long().clamp_max(heights.shape[1] - 2)
+    u, v = u - i, v - j
+    a, b = heights[i, j], heights[i + 1, j]
+    c, d = heights[i, j + 1], heights[i + 1, j + 1]
+    lower = u + v <= 1
+    dx = torch.where(lower, b - a, d - c)
+    dy = torch.where(lower, c - a, d - b)
+    height = torch.where(lower, a + u*dx + v*dy, d + (u-1)*dx + (v-1)*dy)
+    normal = torch.stack((-dx / spacing, -dy / spacing, torch.ones_like(dx)), dim=-1)
+    return height + origin[2], torch.nn.functional.normalize(normal, dim=-1)
 
 
 def _normalize_probs(options: List[str], probs: List[float]) -> np.ndarray:
@@ -81,6 +129,8 @@ def _get_global_terrain_params(cfg) -> Dict[str, Dict]:
 
     if not hasattr(cfg, "terrain_kwargs"):
         return terrain_kwargs
+    if isinstance(cfg.terrain_kwargs, dict):
+        return cfg.terrain_kwargs
 
     for terrain_name in GENESIS_SUBTERRAINS:
         if hasattr(cfg.terrain_kwargs, terrain_name):
@@ -108,8 +158,9 @@ def _build_mixed_grid(cfg) -> List[List[str]]:
     Useful when cfg.mode == "mixed".
     """
     n_x, n_y = cfg.n_subterrains
-    options = list(cfg.mixed.options)
-    probs = _normalize_probs(options, list(cfg.mixed.probs))
+    mixed = class_to_dict(cfg.mixed)
+    options = list(mixed["options"])
+    probs = _normalize_probs(options, list(mixed["probs"]))
 
     grid: List[List[str]] = []
     for _ in range(n_x):
@@ -203,6 +254,15 @@ def build_terrain_spec(cfg) -> TerrainSpec:
     ground_surface = gs.surfaces.Default(
         color=tuple(getattr(cfg, "color", (0.5, 0.5, 0.5)))
     )
+
+    if selected_type == "mild":
+        fractions = list(cfg.spawn_fractions)
+        if len(fractions) != 3 or min(fractions) < 0 or not np.isclose(sum(fractions), 1.):
+            raise ValueError("Expected flat, uneven and ramp reset fractions summing to one")
+        heights, pos = mild_heightfield(cfg)
+        morph = gs.morphs.Terrain(height_field=heights, horizontal_scale=cfg.horizontal_scale,
+                                  vertical_scale=1., pos=pos, name=None)
+        return TerrainSpec("mild", morph, ground_surface, metadata={"mode": "mild", "pos": pos})
 
     # ------------------------------------------------------------------
     # 1) Simple infinite plane

@@ -1,4 +1,4 @@
-"""Focused schema2-to-current reward continuation checks; no simulator updates."""
+"""Reward-only continuation, saved objectives and strict schema checks."""
 import copy
 import hashlib
 from pathlib import Path
@@ -26,8 +26,6 @@ class CurrentRewardsContinuation(unittest.TestCase):
         self.run = Path(self.temp.name)
         cfg, train = task_registry.get_cfgs('go2w')
         self.saved = dict(task='go2w', env_cfg=class_to_dict(cfg), train_cfg=class_to_dict(train))
-        self.saved['env_cfg']['config_version'] = 2
-        self.saved['env_cfg']['rewards']['common_tracking'].pop('precision_kernel')
         self.saved['env_cfg']['rewards']['scales'].update(phase_clearance=-1., ang_vel_xy=-.075)
         self.config = self.run / 'config.yaml'
         self.config.write_text(yaml.safe_dump(self.saved))
@@ -72,6 +70,13 @@ class CurrentRewardsContinuation(unittest.TestCase):
             broad_precision_tracking(e, .25, .03, .25, 'typo')
 
     def test_ordinary_resume_and_replay_preserve_gaussian_source(self):
+        baseline = Path(__file__).resolve().parents[1] / 'ressources/pretrained/go2w/go2w_locomotion/reference/config.yaml'
+        legacy = yaml.safe_load(baseline.read_text())
+        legacy['env_cfg']['config_version'] = 2
+        legacy['env_cfg']['rewards']['common_tracking'].pop('precision_kernel')
+        legacy['env_cfg']['rewards']['scales'].update(phase_clearance=-1., ang_vel_xy=-.075)
+        self.config.write_text(yaml.safe_dump(legacy))
+        digest = hashlib.sha256(self.config.read_bytes()).hexdigest()
         cfg, _, _ = self.resolve()
         replay, _, _ = task_registry.resolve_replay(self.args())
         for resolved in (cfg, replay):
@@ -79,10 +84,12 @@ class CurrentRewardsContinuation(unittest.TestCase):
             self.assertEqual(resolved.rewards.common_tracking['precision_kernel'], 'gaussian')
             self.assertEqual(resolved.rewards.scales.phase_clearance, -1.)
             self.assertEqual(resolved.rewards.scales.ang_vel_xy, -.075)
-        self.assertEqual(hashlib.sha256(self.config.read_bytes()).hexdigest(), self.digest)
+        self.assertEqual(hashlib.sha256(self.config.read_bytes()).hexdigest(), digest)
+        with self.assertRaisesRegex(ValueError, 'Unintended'):
+            self.resolve('--resume_current_rewards')
 
     def test_runtime_all_axes_stand_motion_and_stop_use_same_kernel(self):
-        for flags, kernel in (((), 'gaussian'), (('--resume_current_rewards',), 'absolute_exponential')):
+        for flags in ((), ('--resume_current_rewards',)):
             cfg, _, _ = self.resolve(*flags)
             env = self.registered(cfg)
             for command in ((0., 0., 0.), (.5, 0., 0.), (0., .3, 0.), (0., 0., -.8), (.2, -.1, .3)):
@@ -93,15 +100,13 @@ class CurrentRewardsContinuation(unittest.TestCase):
                     for axis in range(3):
                         c = cfg.rewards.common_tracking
                         expected = broad_precision_tracking(torch.tensor([error]), c['broad_scales'][axis],
-                                                            c['precision_scales'][axis], c['beta'][axis], kernel)
+                                                            c['precision_scales'][axis], c['beta'][axis], 'absolute_exponential')
                         torch.testing.assert_close(env._tracking_axis(axis), expected)
 
     def test_intended_diff_only_idempotent_and_saved_effective_roundtrip(self):
         cfg, train, args = self.resolve('--resume_current_rewards')
         diff = cfg.training_resume['reward_override']['diff']
-        self.assertEqual(set(diff), {'env_cfg.config_version',
-            'env_cfg.rewards.common_tracking.precision_kernel',
-            'env_cfg.rewards.scales.phase_clearance', 'env_cfg.rewards.scales.ang_vel_xy'})
+        self.assertEqual(set(diff), {'env_cfg.rewards.scales.phase_clearance', 'env_cfg.rewards.scales.ang_vel_xy'})
         self.assertEqual(diff['env_cfg.rewards.scales.phase_clearance'], {'saved': -1., 'current': -2.})
         before = class_to_dict(cfg)
         update_cfg_from_args(cfg, train, args)
@@ -165,8 +170,12 @@ class CurrentRewardsContinuation(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'active reward names'):
                 self.resolve('--resume_current_rewards')
         bad = copy.deepcopy(self.saved)
-        bad['env_cfg']['rewards']['common_tracking']['precision_kernel'] = 'absolute_exponential'
+        bad['env_cfg']['rewards']['common_tracking']['precision_kernel'] = 'gaussian'
         with self.assertRaisesRegex(ValueError, 'disagree'):
+            restore_saved_config(bad)
+        bad = copy.deepcopy(self.saved)
+        bad['env_cfg']['config_version'] = 3
+        with self.assertRaisesRegex(ValueError, 'schema 4'):
             restore_saved_config(bad)
         with patch.dict(GO2WCfg.rewards.common_tracking, precision_kernel='gaussian'):
             with self.assertRaisesRegex(ValueError, 'disagree'):

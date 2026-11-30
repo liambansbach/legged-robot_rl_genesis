@@ -153,8 +153,12 @@ def update_cfg_from_args(env_cfg, cfg_train, args):
 
     return env_cfg, cfg_train
 
-def get_args():
+def get_args(*, play=False):
     parser = argparse.ArgumentParser(description="RL Policy")
+    if play:
+        from robot_gym.utils.terrain import MILD_STARTS
+        parser.add_argument("--preview_terrain", choices=MILD_STARTS,
+                            help="Replay on a selected patch of the current task's mild terrain")
 
     custom_parameters = [
         {"name": "--estimator_init", "action": "store_true", "help": "Initialize a new estimator from a full actor checkpoint; requires --resume"},

@@ -20,7 +20,17 @@ def play(args):
         raise ValueError("--manual_control cannot be combined with fixed --command_vx/vy/yaw")
     cfg, train_cfg, checkpoint = task_registry.resolve_replay(args)
     configure_nominal(cfg, args)
-    cfg.env.num_envs = args.num_envs if args.num_envs is not None else (1 if manual else min(cfg.env.num_envs, 5))
+    preview = getattr(args, "preview_terrain", None)
+    if args.num_envs is not None:
+        cfg.env.num_envs = args.num_envs
+    else:
+        cfg.env.num_envs = 1 if manual or preview else min(cfg.env.num_envs, 5)
+    if preview:
+        current, _ = task_registry.get_cfgs(args.task)
+        cfg.terrain = current.terrain
+        cfg.terrain.mode = "mild"
+        cfg.terrain.reset_patch = preview
+        cfg.viewer.pos = (1.2, -2.4, 0.9)
     cfg.env.play_mode = True
     cfg.viewer.visualize_foot_contacts = False
     cfg.viewer.visualize_velocity_arrows = True
@@ -39,10 +49,16 @@ def play(args):
             print(f"Manual limits [vx m/s, vy m/s, yaw rad/s]: {limits}", flush=True)
         env, _ = task_registry.make_env(args.task, args=args, env_cfg=cfg,
                                         initial_command=(0.0, 0.0, 0.0) if manual else None)
-        if manual:
+        if (manual or preview) and not args.headless:
             env.sim.viewer.realtime_factor = 1.0  # Reuse Genesis's physics-step pacing.
         configure_fixed_command(env, args)
         env.reset()
+        if preview:
+            normal = env.terrain_surface(env.base_pos[:1, :2])[1][0]
+            slope = torch.rad2deg(torch.atan2(-normal[:2], normal[2])).tolist()
+            print(f"Terrain: {preview}, slope at spawn (world X, Y): {slope[0]:+.2f}, {slope[1]:+.2f} deg", flush=True)
+            if not args.headless:
+                env.sim.viewer.follow_entity(env.robot)
         runner, _ = task_registry.make_alg_runner(env, args=args, train_cfg=train_cfg, save_config=False)
         from robot_gym.utils.velocity_estimator import inference_policy
         policy = inference_policy(runner, env, getattr(args, "velocity_source", None))
@@ -89,4 +105,4 @@ def play(args):
 
 
 if __name__ == "__main__":
-    play(get_args())
+    play(get_args(play=True))

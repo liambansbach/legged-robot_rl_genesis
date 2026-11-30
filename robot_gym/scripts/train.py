@@ -27,7 +27,8 @@ def train(args):
     env, _ = task_registry.make_env(args.task, args=args, env_cfg=cfg)
     runner, training = task_registry.make_alg_runner(env, args=args, train_cfg=training)
     output = Path(runner.logger.log_dir)
-    if not training.runner.resume and (runner.checkpoint_path is not None or runner.alg.optimizer.state):
+    if not training.runner.resume and not getattr(args, "init_stage_from", None) and (
+            runner.checkpoint_path is not None or runner.alg.optimizer.state):
         raise ValueError("Fresh training unexpectedly loaded learning state")
     metadata = {
         "task": args.task, "seed": training.seed, "python_executable": sys.executable,

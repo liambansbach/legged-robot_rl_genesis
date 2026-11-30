@@ -18,9 +18,13 @@ class LeggedRobotCfg(BaseConfig):
         # "plane"               
         # "heightfield"        -> use a custom heightfield (e.g. from numPy array); requires setting "heightfield"
         # "mixed"              -> random tiles inside one terrain
+        # "mild"               -> flat/uneven/signed ramp sampled per reset
         # "random"             -> WARNING!! randomly choose one entry from options - preferably use mixed mode to lower simulation overhead
         # or directly one Genesis terrain type, e.g. "wave_terrain"
         mode = "plane"
+        spawn_fractions = [0.8, 0.1, 0.1]  # Used only in mild mode; 0.8 m grid spacing suffices.
+        relief_m = 0.01
+        ramp_degrees = 4.
 
         # used only when mode == "random" but the list shows all possible terrain types that can manually set as "mode" or be used in the "mixed" mode:
         options = [

@@ -147,7 +147,9 @@ def export_policy(runner, env, path, onnx=False, parity_histories=None):
                 "span_s": (env.cfg.velocity_estimator['history_length'] - 1) * env.dt,
                 "target_timestamp": "current policy boundary even if sensor channels are delayed/held",
                 "startup": "no simulator-velocity bootstrap; estimator used at first action",
-                "sensor_timing_status": "simulation assumptions; hardware timestamps, bias, delay and filtering are unmeasured",
+                "sensor_timing_status": ("Quiet scatter, gyro offsets and sampling cadence measured; moving errors and transport delay remain uncertain"
+                                         if getattr(env.cfg.noise, "quiet_trace", None) else
+                                         "simulation assumptions; hardware timestamps, bias, delay and filtering are unmeasured"),
                 "required_sensors": sensors,
                 "controller_state": controller},
             actor_tensor_sha256=tensor_hash(runner.alg.actor.state_dict()),

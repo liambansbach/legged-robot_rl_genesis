@@ -32,6 +32,13 @@ def joint_reference():
             for joint, angle in JOINT_REFERENCE.items()}
 
 
+def stand_residuals(fr, fl, rr, rl):
+    """Audit motor order. Each triple is measured q minus that source's own reference."""
+    return {f"{side}_{joint}_joint": value
+            for side, triple in zip(("FR", "FL", "RR", "RL"), (fr, fl, rr, rl))
+            for joint, value in zip(("hip", "thigh", "calf"), triple)}
+
+
 @lru_cache(maxsize=2)
 def reference_geometry(with_centers=False):
     """Design geometry from the measured URDF; no simulation or equilibrium claim."""
@@ -73,7 +80,7 @@ def check_target_intervals(cfg, reader=None):
     return intervals
 
 
-_REFERENCE_HEIGHT, _REFERENCE_DX = reference_geometry()
+_REFERENCE_HEIGHT, _REFERENCE_DX, _WHEEL_CENTERS = reference_geometry(with_centers=True)
 
 
 class GO2WCfg(BaseConfig):
@@ -121,11 +128,14 @@ class GO2WCfg(BaseConfig):
         sampling = {
             'tier_probabilities': [0.8, 0.1, 0.1],
             'reserve_ranges': {
-                'lin_vel_x': [-0.4, 1.2],
-                'lin_vel_y': [-0.5, 0.5],
+                'lin_vel_x': [-1.0, 1.5],
+                'lin_vel_y': [-0.6, 0.6],
                 'ang_vel_yaw': [-1.5, 1.5],
             },
             'precision_ranges': [[-0.063, 0.108], [0.0, 0.0], [-0.16, 0.16]],
+            'release_probability': 0.20,
+            'mixed_wheel_budget_m_s': 1.30,  # Rolling limit is 18 rad/s * 0.09167 m.
+            'wheel_half_track_m': (_WHEEL_CENTERS[0][1] - _WHEEL_CENTERS[1][1]) / 2,
         }
         holds = {
             'eligible_families': ['stand', 'straight', 'arc', 'lateral'],
@@ -162,7 +172,8 @@ class GO2WCfg(BaseConfig):
         kd_scale_range = [0.85, 1.15]
         kp_scale_range = [0.85, 1.15]
         push_duration_range_s = [0.1, 0.2]
-        # One tier, magnitude and horizontal direction per event, held at base COM.
+        # Half of pushes act at the base COM, half above it (world vertical).
+        push_height_range_m = [0.04, 0.14]
         push_force_mixture = {
             'probabilities': [0.8, 0.15, 0.05],
             'magnitude_ranges_n': [[20.0, 50.0], [50.0, 100.0], [100.0, 150.0]],
@@ -191,17 +202,31 @@ class GO2WCfg(BaseConfig):
         send_timeouts = True
 
     class init_state:
-        angular_velocity_noise = 0.03
+        angular_velocity_noise = 0.
         default_joint_angles = joint_reference()  # FL/FR/RL/RR all use JOINT_REFERENCE above.
-        joint_position_noise = 0.03
-        joint_velocity_noise = 0.05
-        linear_velocity_noise = 0.03
-        orientation_noise = [0.02, 0.02, 0.05]
+        joint_position_noise = 0.0
+        joint_velocity_noise = 0.
+        linear_velocity_noise = 0.
+        orientation_noise = [0.015, 0.035, math.pi]
+        stand_reset = {
+            'probabilities': [0.5, 0.4, 0.1],  # Nominal, observed stance, unilateral stress.
+            'templates_rad': {
+                'hardware_001': stand_residuals(
+                    (-.02676, -.00664, -.09497), (+.02652, +.00986, -.10867),
+                    (-.11145, -.01144, -.10061), (+.11179, -.00771, -.09674)),
+                'physx_002': stand_residuals(
+                    (-.0550, -.02620, -.0670), (+.0592, -.02580, -.0675),
+                    (-.1622, -.05220, -.1250), (+.1673, -.05215, -.1244)),
+            },
+            'hip_axle_scale': [.9, 1.06],
+            'challenge_hip_rad': [.20, .30],
+        }
         pos = [0.0, 0.0, _REFERENCE_HEIGHT + SPAWN_CLEARANCE]
         rot = [1.0, 0.0, 0.0, 0.0]
 
     class noise:
         add_noise = True
+        quiet_trace = 'config/quiet_50hz.npz'
         noise_level = 1.0
         class noise_scales:
             ang_vel = 0.08
@@ -227,9 +252,9 @@ class GO2WCfg(BaseConfig):
     phase_guidance = {
         'period_s': 0.8,
         'stance_fraction': 0.65,
-        'apex_m': 0.04,
+        'apex_m': 0.05,
         'offsets': {'FL_foot': 0.0, 'FR_foot': 0.5, 'RL_foot': 0.5, 'RR_foot': 0.0},
-        'randomize_reset': True,
+        'randomize_reset': False,
     }
     phase_observation_mode = 'command_demand'
     # Training supervision only. Any changed command, including speed-only,
@@ -271,6 +296,13 @@ class GO2WCfg(BaseConfig):
             'lateral_full_m_s': 0.03,
             'yaw_full_rad_s': 0.25,
             'stepping_fraction': 0.05,
+        }
+        recovery = {
+            'hip_enter_rad': .10, 'hip_exit_rad': .06, 'hip_persistence_s': .20,
+            'tilt_enter_rad': .18, 'tilt_exit_rad': .13,
+            'rate_enter_rad_s': .85, 'rate_exit_rad_s': .35, 'settle_s': .20,
+            'free_joint_fraction': .10, 'wheel_rate_fraction': .05,
+            'hip_load_threshold_nm': 10.,  # Descriptive load-duration threshold.
         }
         class scales:
             ang_vel_xy = -0.15
@@ -337,12 +369,15 @@ class GO2WCfg(BaseConfig):
         color = [0.18, 0.18, 0.21]
         curriculum = False
         heightfield = None
-        horizontal_scale = 0.25
+        horizontal_scale = 0.8
         mixed = {
             'options': ['flat_terrain', 'random_uniform_terrain', 'wave_terrain', 'pyramid_sloped_terrain', 'pyramid_stairs_terrain', 'stepping_stones_terrain', 'fractal_terrain'],
             'probs': [0.05, 0.2, 0.2, 0.2, 0.1, 0.2, 0.05],
         }
-        mode = 'plane'
+        mode = 'mild'
+        spawn_fractions = [0.8, 0.1, 0.1]  # Flat, smooth uneven, signed ramps.
+        relief_m = 0.01
+        ramp_degrees = 4.
         n_subterrains = [7, 7]
         name = 'go2w_training_terrain'
         options = ['plane',
@@ -396,7 +431,7 @@ class GO2WCfg(BaseConfig):
         visualize_foot_contacts = False
         visualize_velocity_arrows = False
 
-    config_version = 3  # Absolute-exponential precision; unchanged 58+7 interface.
+    config_version = 4  # Post-stand recovery and terrain-relative supervision; same actor.
 
 
 class GO2WCfgPPO(BaseConfig):
@@ -465,13 +500,14 @@ class GO2WCfgPPO(BaseConfig):
 
 def add_arguments(parser):
     parameters = [
+        {"name": "--init_stage_from", "metavar": "CHECKPOINT.pt", "help": "Start the current Go2-W objective with a saved actor and its normalizer, fresh critic and Adam, and truth velocity PPO"},
         {"name": "--resume_current_rewards", "action": "store_true", "help": "Explicit Go2-W continuation with current tracking precision and clearance/angular scales; validate all unrelated settings and retain full learning state"},
         {"name": "--resume_current_reward_scales", "action": "store_true", "help": "Go2-W training resume only: replace saved reward scales with current GO2WCfg scales; retain all other saved settings and learning state"},
         {"name": "--skip_zero_action_probe", "action": "store_true", "help": "Bank evaluation: retain all policy cases, omit the equilibrium zero-action probe"},
         {"name": "--diagnostic_trace", "action": "store_true", "help": "Read substep control forces, summed ground loads and cylinder geometry"},
         {"name": "--diagnostic_trace_cases", "nargs": "+", "help": "sensor_sustained recording only: restrict substep capture to these selected cases; default is forward_fast and lateral_strong_positive"},
         {"name": "--reference_config", "help": "Explicit audited saved config, if not next to the checkpoint"},
-        {"name": "--eval_mode", "choices": ["nominal", "bank", "equilibrium", "sustained", "closed_loop", "precision_screen", "precision_dr", "transfer_screen", "sensor_sustained", "source_yaw"], "default": "nominal"},
+        {"name": "--eval_mode", "choices": ["nominal", "bank", "equilibrium", "sustained", "closed_loop", "precision_screen", "precision_dr", "transfer_screen", "sensor_sustained", "source_yaw", "recovery_screen"], "default": "nominal"},
         {"name": "--source_yaw_friction", "type": float, "choices": [1.0, 0.7], "default": 1.0, "help": "source_yaw only: nominal eight cases, or two +/- .8 wheel-only contact sensitivities; never a default calibration"},
         {"name": "--eval_phase_offset", "type": float, "default": 0., "help": "sensor_sustained only: initial phase offset in cycles [0,1); phase still advances normally"},
         {"name": "--eval_rolling_phase_zero", "action": "store_true", "help": "Isolated sensor_sustained diagnostic: zero raw phase only at zero step demand; stand/forward plus roll-lateral-roll transition; latent clock and rewards unchanged"},
@@ -507,15 +543,32 @@ def restore_saved_config(saved):
     if active != expected or env.get("phase_observation_mode") != "command_demand":
         raise ValueError("Unsupported saved Go2-W reward/phase contract; use its historical source checkout")
 
+    # Older saved configurations predate exactly these optional settings.
+    # Their absence keeps the original simulator and observation behavior.
+    stage_fields = {
+        "env_cfg.init_state.stand_reset", "env_cfg.rewards.recovery", "env_cfg.noise.quiet_trace",
+        "env_cfg.terrain.spawn_fractions", "env_cfg.terrain.relief_m", "env_cfg.terrain.ramp_degrees",
+        "env_cfg.domain_rand.push_height_range_m", "env_cfg.commands.sampling.mixed_wheel_budget_m_s",
+        "env_cfg.commands.sampling.release_probability", "env_cfg.commands.sampling.wheel_half_track_m",
+    } if env["config_version"] < 4 else set()
+
     def restore(template, values, path):
         result = SimpleNamespace()
         for key in class_to_dict(template):
             shape = getattr(template, key)
+            if f"{path}.{key}" in stage_fields:
+                if key in values:
+                    raise ValueError(f"{path}.{key} requires Go2-W schema 4")
+                continue
             if key not in values:
                 raise ValueError(f"Incomplete saved Go2-W config: missing {path}.{key}")
             value = values[key]
-            if isinstance(shape, dict) and isinstance(value, dict) and not shape.keys() <= value.keys():
-                raise ValueError(f"Incomplete saved Go2-W config: missing fields in {path}.{key}")
+            if isinstance(shape, dict) and isinstance(value, dict):
+                if any(f"{path}.{key}.{field}" in stage_fields for field in value):
+                    raise ValueError(f"New fields in {path}.{key} require Go2-W schema 4")
+                missing = {f"{path}.{key}.{field}" for field in shape.keys() - value.keys()} - stage_fields
+                if missing:
+                    raise ValueError(f"Incomplete saved Go2-W config: missing fields {sorted(missing)}")
             if hasattr(shape, "__dict__"):
                 value = restore(shape, value, path + "." + key)
             setattr(result, key, copy.deepcopy(value))
@@ -527,11 +580,11 @@ def restore_saved_config(saved):
 
 def validate_schema(saved):
     version = saved.get('config_version')
-    if version not in (2, 3):
+    if version not in (2, 3, 4):
         raise ValueError("Go2-W training schema changed: use the checkpoint's historical source checkout; old rewards/critic inputs will not be replaced by current defaults")
     kernel = saved.get('rewards', {}).get('common_tracking', {}).get('precision_kernel')
     if (version == 2 and kernel not in (None, 'gaussian')
-            or version == 3 and kernel != 'absolute_exponential'):
+            or version >= 3 and kernel != 'absolute_exponential'):
         raise ValueError("Go2-W saved schema and tracking precision kernel disagree")
 
 
@@ -567,6 +620,21 @@ def configure(env_cfg, train_cfg, args):
     """Restore saved settings before optionally applying current reward definitions."""
     current_rewards = getattr(args, "resume_current_reward_scales", False)
     current_definitions = getattr(args, "resume_current_rewards", False)
+    if getattr(args, "init_stage_from", None):
+        if (args.resume or getattr(args, "estimator_init", False) or getattr(args, "_replay_restored", False)
+                or any(getattr(args, k, None) is not None
+                       for k in ("load_run", "checkpoint", "reference_config", "estimator_stage", "velocity_source"))):
+            raise ValueError("--init_stage_from starts a separate truth-input training run from one explicit checkpoint")
+        if not hasattr(args, "_stage_parent"):
+            args._stage_parent = stage_parent(args.init_stage_from)
+            args.resolved_checkpoint = args._stage_parent['checkpoint']
+            args.resolved_config_path = args._stage_parent['source_config']
+        if env_cfg is not None:
+            env_cfg.training_resume = copy.deepcopy(args._stage_parent)
+        if train_cfg is not None:
+            train_cfg.runner.checkpoint_load_cfg = dict(actor=True, critic=False, optimizer=False, iteration=False)
+            from robot_gym.utils.velocity_estimator import default_config
+            train_cfg.algorithm.learning_rate = default_config()['finetune_learning_rate']
     if current_rewards and current_definitions:
         raise ValueError("Choose only one current-reward resume option")
     if (current_rewards or current_definitions) and (not args.resume or getattr(args, "_replay_restored", False)):
@@ -575,6 +643,40 @@ def configure(env_cfg, train_cfg, args):
         raise ValueError("--resume_current_rewards requires explicit --load_run and --checkpoint")
     if args.resume and not getattr(args, "_replay_restored", False) and args.load_run is None:
         raise ValueError("Go2-W --resume requires an explicit --load_run saved directory")
+
+
+def stage_parent(filename):
+    """Validate semantics before importing actor weights, including its normalizer."""
+    from pathlib import Path
+    import yaml
+    from robot_gym.utils.diagnostics import sha256
+    from robot_gym.utils.helpers import class_to_dict
+
+    checkpoint = Path(filename).resolve(strict=True)
+    config_path = checkpoint.with_name("config.yaml")
+    saved = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    if saved.get("task", "go2w") != "go2w" or saved["env_cfg"]["asset"]["name"] != "go2w":
+        raise ValueError("Stage parent must be a Go2-W checkpoint")
+    parent, parent_train = restore_saved_config(saved)
+    current, train = GO2WCfg(), GO2WCfgPPO()
+    # Equal shapes alone cannot detect reordered actions or rescaled inputs.
+    fields = ("asset.joint_names", "asset.robot_file", "asset.sha256", "init_state.default_joint_angles",
+              "env.num_actions", "env.num_observations", "normalization", "control.action_scale",
+              "control.control_type", "control.wheel_velocity_target_limit", "control.stiffness",
+              "control.damping", "control.decimation", "sim.dt", "phase_observation_mode")
+    for field in fields:
+        source, target = parent, current
+        for key in field.split("."):
+            source, target = getattr(source, key), getattr(target, key)
+        if class_to_dict(source) != class_to_dict(target):
+            raise ValueError(f"Incompatible stage parent actor contract: {field}")
+    if (parent.phase_guidance["period_s"] != current.phase_guidance["period_s"]
+            or class_to_dict(parent_train.actor) != class_to_dict(train.actor)):
+        raise ValueError("Incompatible stage parent actor architecture or clock period")
+    return dict(checkpoint=str(checkpoint), checkpoint_sha256=sha256(checkpoint),
+                source_config=str(config_path), source_config_sha256=sha256(config_path),
+                source_config_version=parent.config_version,
+                state="parent actor, observation normalizer and action std; fresh critic, critic normalizer and Adam; local iteration zero")
 
 
 def prepare_resume(restored_env, restored_train, checkpoint, args):
@@ -657,7 +759,11 @@ def validate_training(args, env_cfg, train_cfg):
             if reward_continuation_diff(args._go2w_reward_contract, actual):
                 raise ValueError("Effective current rewards differ from the central configuration")
     else:
-        if (train_cfg.runner.resume or getattr(args, "resolved_checkpoint", None)
+        if getattr(args, "init_stage_from", None):
+            if (env_cfg.velocity_estimator is not None or train_cfg.runner.resume or
+                    train_cfg.runner.checkpoint_load_cfg != dict(actor=True, critic=False, optimizer=False, iteration=False)):
+                raise ValueError("Go2-W stage initialization requires native truth PPO and an actor-only load")
+        elif (train_cfg.runner.resume or getattr(args, "resolved_checkpoint", None)
                 or any(getattr(args, k, None) is not None for k in ("load_run", "checkpoint", "reference_config"))
                 or any(getattr(train_cfg.runner, k) is not None for k in
                        ("load_run", "checkpoint", "resume_path", "checkpoint_load_cfg"))):

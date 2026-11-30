@@ -133,6 +133,76 @@ class ReferenceTracking(unittest.TestCase):
         env.commands[:,1]=.02
         torch.testing.assert_close(env._reward_wheel_rate_zero(),torch.zeros(6))
 
+    def test_persistent_posture_fast_catch_and_slope_settling(self):
+        env = self.fixture()
+        env.commands.zero_()
+        env.command_resampling_enabled = True
+        env.command_steps_left = torch.ones(6, dtype=torch.long)
+        env.default_dof_pos = torch.zeros(1, 16)
+        env.hip_indices = [0, 4, 8, 12]
+        env.dof_pos = torch.zeros(6, 16)
+        env.dof_pos[0, 8] = .11
+        env.dof_pos[3, 8] = .09
+        env.base_ang_vel.zero_()
+        env.base_ang_vel[1, 0] = .86
+        env.projected_gravity = torch.tensor([[.07, 0., -.9975]]).repeat(6, 1)
+        env.projected_gravity[2, 0] = .20
+        for name in ('hip_error_ticks', 'hip_settle_ticks', 'catch_settle_ticks', 'recovery_ticks'):
+            setattr(env, name, torch.zeros(6, dtype=torch.long))
+        for name in ('posture_correction', 'balance_catch', 'recovering'):
+            setattr(env, name, torch.zeros(6, dtype=torch.bool))
+        for _ in range(9):
+            env._update_recovery()
+            self.assertEqual(env.recovering.tolist(), [False, True, True, False, False, False])
+        env._update_recovery()
+        self.assertEqual(env.posture_correction.tolist(), [True, False, False, False, False, False])
+        env.base_ang_vel.zero_()
+        env.projected_gravity[:, 0] = .07  # Remain on a mild slope.
+        env.dof_pos[0, 8] = .08
+        for _ in range(10):
+            env._update_recovery()
+        self.assertEqual(env.recovering.tolist(), [True, False, False, False, False, False])
+        env.dof_pos[0, 8] = .05
+        for _ in range(10):
+            env._update_recovery()
+        self.assertFalse(env.recovering.any())
+        self.assertGreaterEqual(env.command_steps_left[0].item(), round(1. / env.dt))
+
+    def test_unphased_rewards_preserve_actual_hip_incentive_and_holding_torque(self):
+        env = self.fixture()
+        env.commands.zero_()
+        env.recovering = torch.tensor([False, True, True, True, True, True])
+        env.hip_indices = [0, 4, 8, 12]
+        env.leg_action_indices = [i for i in range(16) if i % 4 != 3]
+        env.wheel_action_indices = [3, 7, 11, 15]
+        env.default_dof_pos = torch.zeros(1, 16)
+        env.dof_pos = torch.zeros(6, 16)
+        env.dof_pos[2, 0] = .12
+        env.dof_pos[3, 1] = .12
+        env.reference_pose_scales = torch.tensor([.08, .12, .12] * 4)
+        pose = env._reward_reference_pose()
+        self.assertGreater(pose[2] - pose[1], 10 * (pose[3] - pose[1]))
+        env.desired_clearance = env.desired_swing = torch.zeros(6, 4)
+        env.wheel_clearance = torch.full((6, 4), .05)
+        env.nominal_support_load = 48.
+        env.wheel_normal_force = torch.zeros(6, 4)
+        env.wheel_normal_force[:, 0] = 45.
+        for fn in (env._reward_phase_clearance, env._reward_phase_support, env._reward_insufficient_support):
+            cost = fn()
+            self.assertGreater(cost[0], 0.)
+            self.assertTrue((cost[1:] == 0.).all())
+        env.dof_vel = torch.ones(6, 16)
+        speed_cost = env._reward_wheel_rate_zero()
+        self.assertGreater(speed_cost[0], speed_cost[1])
+        env.actions = torch.ones(6, 16)
+        env.dof_vel.zero_()
+        self.assertFalse(env._reward_wheel_rate_zero().any())
+        env.torques = torch.zeros(6, 16)
+        env.torque_limits = torch.ones(16)
+        env.torques[0, 0] = env.torques[1, 1] = .5
+        effort = env._reward_normalized_effort()
+        torch.testing.assert_close(effort[0], 13 * effort[1])
+
     def test_fresh_fixed_complete_and_rejects_loading(self):
         cfg,train,args=self.resolve()
         self.assertIsNone(getattr(args, 'resolved_checkpoint', None))
@@ -144,7 +214,7 @@ class ReferenceTracking(unittest.TestCase):
         self.assertEqual((train.algorithm.schedule,train.algorithm.learning_rate,train.algorithm.gamma,train.algorithm.lam),('fixed',3e-4,.995,.95))
         self.assertEqual(train.actor.distribution_cfg['init_std'],.4)
         self.assertTrue(cfg.sim.enable_self_collision)
-        self.assertEqual(cfg.phase_guidance['apex_m'],.04)
+        self.assertEqual(cfg.phase_guidance['apex_m'],.05)
         self.assertEqual(cfg.commands.linear_deadzone,.01)
         for flags in [('--resume',),('--load_run','old'),('--checkpoint','1499')]:
             with self.subTest(flags=flags),self.assertRaises(ValueError):self.resolve(*flags)

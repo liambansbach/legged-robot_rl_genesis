@@ -127,7 +127,8 @@ class PhysicsDiagnostics:
             .amax(dim=0),
             "summed_normal_ground_force": self.normal_force.clone(),
             "legacy_force_support": e.foot_contacts.clone(),
-            "wheel_clearance": cylinder_clearance(e.foot_pos, q, *self.geometry),
+            "wheel_clearance": cylinder_clearance(e.foot_pos, q, *self.geometry,
+                                                  surface=getattr(e, 'terrain_surface', None)),
             "base_quat_wxyz": e.base_quat.clone(),
             "wheel_link_quat_wxyz": q.clone(),
             "base_heading": heading_wxyz(e.base_quat),
@@ -185,7 +186,10 @@ class ReferenceCapture(PhysicsDiagnostics):
         contacts = r.get_contacts(exclude_self_contact=True, with_entity=e.ground_floor_entity, is_padded=True)
         links = torch.cat((contacts["link_a"], contacts["link_b"]), dim=1)
         valid = torch.cat((contacts["valid_mask"], contacts["valid_mask"]), dim=1)
-        force = torch.cat((contacts["force_a"], contacts["force_b"]), dim=1)[..., 2].abs()
+        if getattr(e, 'wheel_contact_lateral_speed', None) is not None:
+            contacts["normal_load"] = (contacts["force_a"] * contacts["normal"]).sum(dim=-1).abs()
+        force = (contacts["normal_load"].repeat(1, 2) if "normal_load" in contacts else
+                 torch.cat((contacts["force_a"], contacts["force_b"]), dim=1)[..., 2].abs())
         robot_side = (links >= r.link_start) & (links < r.link_end)
         wheel_side = (links[..., None] == e.foot_link_indices).any(dim=-1)
         targets = (e.applied_actions * e.action_scale).clone()
@@ -197,7 +201,7 @@ class ReferenceCapture(PhysicsDiagnostics):
             "angular_body": rotate_wxyz(inverse, r.get_ang()),
             "targets": targets, "control_force": self.substep_forces[-1],
             "wheel_normal_force": summed_normal_force(contacts, e.foot_link_indices),
-            "clearance": cylinder_clearance(pos, wheel_quat, *self.geometry),
+            "clearance": cylinder_clearance(pos, wheel_quat, *self.geometry, surface=e.terrain_surface),
             "nonwheel_normal_force": (force * (valid & robot_side & ~wheel_side)).sum(dim=1, keepdim=True),
         }
         if self.contact_details:

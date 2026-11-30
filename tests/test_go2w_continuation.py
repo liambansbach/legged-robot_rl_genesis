@@ -64,6 +64,40 @@ class RewardScaleContinuation(unittest.TestCase):
         self.assertEqual(class_to_dict(replay.rewards), self.saved['env_cfg']['rewards'])
         self.assertEqual(hashlib.sha256(self.config.read_bytes()).hexdigest(), self.digest)
 
+    def test_published_pair_replays_and_stage_uses_current_config(self):
+        parent_dir = Path(__file__).resolve().parents[1] / 'ressources/pretrained/go2w/go2w_locomotion/checkpoint'
+        parent = parent_dir / 'model_2197.pt'
+        replay, _, _ = task_registry.resolve_replay(self.args('--load_run', str(parent_dir), '--checkpoint', '2197'))
+        self.assertEqual((replay.config_version, replay.terrain.mode, replay.velocity_estimator['stage']),
+                         (3, 'plane', 'warmup'))
+        self.assertFalse(hasattr(replay.init_state, 'stand_reset'))
+        self.assertFalse(hasattr(replay.noise, 'quiet_trace'))
+        self.assertEqual(replay.phase_guidance['apex_m'], .04)
+        with patch.object(sys, 'argv', ['train', '--task', 'go2w', '--init_stage_from', str(parent)]):
+            args = get_args()
+        cfg, train = task_registry.get_cfgs('go2w')
+        update_cfg_from_args(cfg, train, args)
+        validate_training(args, cfg, train)
+        self.assertEqual(cfg.config_version, 4)
+        self.assertIsNone(cfg.velocity_estimator)
+        self.assertEqual(train.runner.checkpoint_load_cfg, dict(actor=True, critic=False, optimizer=False, iteration=False))
+        self.assertEqual((train.runner.resume, train.algorithm.schedule, train.algorithm.learning_rate),
+                         (False, 'fixed', 3e-5))
+        self.assertEqual(cfg.init_state.default_joint_angles, replay.init_state.default_joint_angles)
+        self.assertEqual(class_to_dict(cfg.control), class_to_dict(replay.control))
+        self.assertEqual(cfg.training_resume['checkpoint'], str(parent))
+        with self.assertRaisesRegex(ValueError, 'training-only'):
+            task_registry.resolve_replay(args)
+
+    def test_stage_rejects_reordered_parent_joints(self):
+        self.saved['env_cfg']['asset']['joint_names'].reverse()
+        self.config.write_text(yaml.safe_dump(self.saved))
+        with patch.object(sys, 'argv', ['train', '--task', 'go2w', '--init_stage_from', str(self.run/'model_7.pt')]):
+            args = get_args()
+        cfg, train = task_registry.get_cfgs('go2w')
+        with self.assertRaisesRegex(ValueError, 'asset.joint_names'):
+            update_cfg_from_args(cfg, train, args)
+
     def test_opted_in_diff_is_only_yaw_and_configuration_is_idempotent(self):
         cfg, train, args = self.resolve(True)
         diff = cfg.training_resume['reward_scale_override']['diff']

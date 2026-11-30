@@ -7,11 +7,39 @@ from robot_gym.envs import *  # noqa: F401,F403
 from robot_gym.utils import get_args, task_registry
 
 
+def check_selective_handover(env):
+    env.set_fixed_command((0., 0., 0.))
+    env.reset_kind_override = torch.full_like(env.all_env_ids, 2)
+    history = env.sensor_history.history[1:].clone()
+    phase = env.phase[1:].clone()
+    delays = env.action_history[1:].clone()
+    steps = env.episode_length_buf[1:].clone()
+    tick = env.common_step_counter
+    env.reset_idx(env.all_env_ids[:1])
+    env._update_robot_state()
+    env.compute_observations()
+    assert tick == env.common_step_counter and env.phase[0] == 0.
+    assert env.reset_kind[0] == 2 and not env.action_history[0].any()
+    assert not env.recovering[0] and not env.actions[0].any()
+    assert .20 <= (env.dof_pos[0, env.hip_indices] - env.default_dof_pos[0, env.hip_indices]).abs().max() <= .30
+    first = env.sensor_history.history[0]
+    torch.testing.assert_close(first, first[-1].expand_as(first), atol=0., rtol=0.)
+    torch.testing.assert_close(first[-1], env.obs_buf[0, 3:], atol=0., rtol=0.)
+    torch.testing.assert_close(env.sensor_history.history[1:], history, atol=0., rtol=0.)
+    torch.testing.assert_close(env.action_history[1:], delays, atol=0., rtol=0.)
+    torch.testing.assert_close(env.phase[1:], phase, atol=0., rtol=0.)
+    torch.testing.assert_close(env.episode_length_buf[1:], steps)
+
+
 def smoke(args):
     cfg, _ = task_registry.get_cfgs(args.task)
     cfg.env.num_envs = args.num_envs or 8
     if args.task == "go2w" and cfg.env.num_envs < 2:
         raise ValueError("Go2-W friction smoke needs at least two environments")
+    if args.task == "go2w":
+        from robot_gym.utils.velocity_estimator import default_config
+        cfg.velocity_estimator = default_config()
+        cfg.env.capture_transitions = True
     cfg.sim.performance_mode = False
     cfg.noise.add_noise = False
     cfg.init_state.joint_position_noise = 0.0
@@ -28,6 +56,17 @@ def smoke(args):
     env, _ = task_registry.make_env(args.task, args=args, env_cfg=cfg)
     env.command_resampling_enabled = False
     env.commands.zero_()
+    if args.task == "go2w" and env.current_terrain_type == "mild":
+        from robot_gym.utils.terrain import MILD_STARTS
+        env.terrain_reset_kind[:] = env.all_env_ids % len(MILD_STARTS)
+        env.reset_kind_override = env.all_env_ids % 3
+        env.reset()
+        pos = env.robot.get_pos()
+        height, normal = env.terrain_surface(pos[:, :2])
+        torch.testing.assert_close(height, env.ground_floor_entity.get_terrain_height(pos[:, None, :2])[:, 0])
+        vertical_gap = env.wheel_clearance / env.terrain_surface(env.foot_pos[..., :2])[1][..., 2]
+        torch.testing.assert_close(vertical_gap.amin(1), torch.full_like(height, .003), atol=1e-4, rtol=0.)
+        torch.testing.assert_close(env.terrain_kind, env.terrain_reset_kind)
     action = torch.zeros((env.num_envs, env.num_actions), device=env.device)
     for _ in range(100):
         obs, reward, done, _ = env.step(action)
@@ -37,13 +76,15 @@ def smoke(args):
     report = {
         "task": args.task,
         "observation_shape": list(obs["policy"].shape),
-        "standing_height": env.base_pos[:, 2].tolist(),
+        "standing_height": env.base_clearance.tolist(),
     }
     if args.task == "go2w":
         assert env.wheel_action_indices == [3, 7, 11, 15]
-        assert env.foot_contacts.all(), (
-            "All cylinders should contact the flat floor at nominal stand"
-        )
+        assert env.foot_contacts[0].all(), "All cylinders should contact the flat floor at nominal stand"
+        if env.current_terrain_type == "mild":
+            report["terrain_starts"] = env.terrain_kind.tolist()
+            report["surface_normals_at_reset"] = normal.tolist()
+            assert torch.isfinite(env.wheel_contact_lateral_speed).all()
         assert env.friction_coefficients.std() > 0.01
         # Contact-pair coefficient is max of the two geometry coefficients after DR ratios.
         geoms = [g for link in env.ankle_links for g in link.geoms]
@@ -57,7 +98,11 @@ def smoke(args):
         report["effective_wheel_friction"] = effective.tolist()
         assert effective.std() > 0.01
         # Verify that a selective reset preserves the environment's actual randomized friction.
+        other_pos = env.robot.get_pos()[1:].clone()
+        other_q = env.robot.get_dofs_position(env.joint_dof_idx)[1:].clone()
         env.reset_idx(torch.tensor([0], device=env.device))
+        torch.testing.assert_close(env.robot.get_pos()[1:], other_pos, atol=0., rtol=0.)
+        torch.testing.assert_close(env.robot.get_dofs_position(env.joint_dof_idx)[1:], other_q, atol=0., rtol=0.)
         restored = env.sim.rigid_solver.get_geoms_friction_ratio([g.idx for g in geoms])
         torch.testing.assert_close(restored, ratios)
         for _ in range(100):
@@ -77,16 +122,17 @@ def smoke(args):
         assert env.push_steps_left[0] == 0
         torch.testing.assert_close(kp, env.robot.get_dofs_kp(env.joint_dof_idx))
         torch.testing.assert_close(kv, env.robot.get_dofs_kv(env.joint_dof_idx))
-        # With zero leg targets and zero wheel velocity targets, public forces must still be P/V forces.
+        # Compare all rows at the last integrated boundary, including terminal stress cases.
+        state = env.transition_state
         predicted = (
-            env.base_p_gains * (env.default_dof_pos - env.dof_pos)
-            - env.base_d_gains * env.dof_vel
+            env.base_p_gains * (env.default_dof_pos - state["dof_pos"])
+            - env.base_d_gains * state["dof_vel"]
         )
         predicted[:, env.v_control_mask] = (
-            -env.base_d_gains[env.v_control_mask] * env.dof_vel[:, env.v_control_mask]
+            -env.base_d_gains[env.v_control_mask] * state["dof_vel"][:, env.v_control_mask]
         )
         torch.testing.assert_close(
-            env.torques,
+            state["torques"],
             predicted.clamp(-env.torque_limits, env.torque_limits),
             atol=2e-4,
             rtol=2e-4,
@@ -94,6 +140,8 @@ def smoke(args):
     if args.task == "go2w":
         env.step(torch.full_like(action, 2.0))
         assert env.actions.abs().max() == 1.0
+        check_selective_handover(env)
+        report["selective_handover_history"] = "passed"
     print(json.dumps(report, indent=2), flush=True)
     gs.destroy()
     print("SMOKE PASS; clean shutdown", flush=True)

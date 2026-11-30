@@ -14,7 +14,7 @@ from genesis.utils.geom import quat_to_xyz, transform_by_quat, inv_quat, xyz_to_
 from robot_gym.envs.base.base_task import BaseTask
 from robot_gym.utils.helpers import class_to_dict
 from .legged_robot_config import LeggedRobotCfg
-from robot_gym.utils.terrain import build_terrain_spec
+from robot_gym.utils.terrain import build_terrain_spec, heightfield_surface, MILD_STARTS
 
 class LeggedRobot(BaseTask):
     def __init__(self, cfg: LeggedRobotCfg, sim_params, sim_device, headless):
@@ -117,7 +117,7 @@ class LeggedRobot(BaseTask):
 
         if self.cfg.env.capture_transitions:
             self.transition_state = {name: getattr(self, name).clone() for name in (
-                "commands", "base_lin_vel", "base_ang_vel", "rpy", "base_pos", "nonfoot_contact_count",
+                "commands", "base_lin_vel", "base_ang_vel", "rpy", "base_pos", "base_clearance", "nonfoot_contact_count",
                 "dof_vel", "torques", "actions", "dof_pos", "foot_contacts", "foot_pos", "base_quat",
                 "time_out_buf", "reset_buf", "episode_length_buf",
             )}
@@ -156,6 +156,11 @@ class LeggedRobot(BaseTask):
 
         self.reset_buf = self._compute_fallen_mask()
         self.time_out_buf = self.episode_length_buf >= self.max_episode_length # no terminal reward for time-outs
+        if self.height_samples is not None:
+            # Truncate while the entire robot is still supported by the physical mesh.
+            xy = self.base_pos[:, :2]
+            self.time_out_buf |= ((xy < self.terrain_origin[:2] + .6) |
+                                  (xy > self.terrain_upper_xy - .6)).any(dim=-1)
         self.reset_buf |= self.time_out_buf # robot-fallen OR time-out -> reset
 
 
@@ -296,13 +301,17 @@ class LeggedRobot(BaseTask):
         """
         # Base-Pos & -Orientation (Quaternions)
         self.base_pos[:] = self.robot.get_pos()
+        ground_height, self.ground_normal = self.terrain_surface(self.base_pos[:, :2])
+        self.base_clearance = self.base_pos[:, 2] - ground_height
         self.base_quat[:] = self.robot.get_quat()
         self.rpy[:] = quat_to_xyz(self.base_quat) # roll, pitch, yaw (in euler angles)
 
         # Base velocities in body coordinates
         inv_q = inv_quat(self.base_quat)
         self.projected_gravity[:] = transform_by_quat(self.global_gravity, inv_q)
-        self.base_lin_vel[:] = transform_by_quat(self.robot.get_vel(), inv_q)
+        velocity = self.robot.get_vel()
+        self.terrain_normal_velocity = (velocity * self.ground_normal).sum(dim=-1)
+        self.base_lin_vel[:] = transform_by_quat(velocity, inv_q)
         self.base_ang_vel[:] = transform_by_quat(self.robot.get_ang(), inv_q)
 
         # DOF-Pos & -Vel (only Motor-DOFs)
@@ -312,6 +321,8 @@ class LeggedRobot(BaseTask):
         self.torques[:] = self.robot.get_dofs_control_force(dofs_idx_local=self.joint_dof_idx)
         self.foot_pos[:] = self.robot.get_links_pos(self.foot_link_indices_local)
         self.current_ankle_heights[:] = self.foot_pos[:, :, 2]
+        if self.height_samples is not None:
+            self.current_ankle_heights -= self.terrain_surface(self.foot_pos[..., :2])[0]
         self.foot_lin_vel[:] = self.robot.get_links_vel(self.foot_link_indices_local)
         self.foot_euler[:] = quat_to_xyz(self.robot.get_links_quat(self.foot_link_indices_local))
         self.foot_contacts[:] = self._compute_foot_contacts()
@@ -331,6 +342,8 @@ class LeggedRobot(BaseTask):
             with_entity=self.ground_floor_entity,
             is_padded=True,
         )
+        if "normal" in contacts and (self.height_samples is not None or getattr(self.cfg.init_state, 'stand_reset', None)):
+            contacts["normal_load"] = (contacts["force_a"] * contacts["normal"]).sum(dim=-1).abs()
         if getattr(self, "wheel_geometry_enabled", getattr(self, "step_recovery", False)):
             self._update_wheel_support(contacts)
         if getattr(self, "physics_diagnostics", None) is not None:
@@ -347,8 +360,8 @@ class LeggedRobot(BaseTask):
         contact_forces = torch.cat([force_a, force_b], dim=1)        # (N, 2K, 3)
         contact_valid = torch.cat([valid_mask, valid_mask], dim=1)   # (N, 2K)
 
-        # Ground-contact thresholds use the world vertical force component.
-        normal_force = torch.abs(contact_forces[..., 2])
+        normal_force = (contacts["normal_load"].repeat(1, 2) if "normal_load" in contacts
+                        else contact_forces[..., 2].abs())
 
         force_threshold = self.cfg.rewards.contact_force_threshold
         contact_valid = contact_valid & (normal_force > force_threshold)
@@ -420,7 +433,7 @@ class LeggedRobot(BaseTask):
         """Per-environment fall flag from configured base height, roll and pitch limits."""
 
         # Height check
-        height = self.base_pos[:, 2]
+        height = self.base_clearance
         too_low = height < self.cfg.termination.base_height_threshold
 
         # Orientation check (Roll & Pitch)
@@ -547,16 +560,7 @@ class LeggedRobot(BaseTask):
             env_ids = env_ids.to(device=self.device, dtype=torch.long)
 
 
-        shape = (len(env_ids), self.num_dof)
-        relative = getattr(self.cfg.init_state, "relative_joint_position_noise", 0.0)
-        if relative:
-            # Early walking runs varied the reference angles proportionally.
-            scale = torch.empty(shape, device=self.device).uniform_(1.0 - relative, 1.0 + relative)
-            reset_pos = self.default_dof_pos * scale
-        else:
-            amplitude = self.cfg.init_state.joint_position_noise
-            pos_noise = gs_rand_float(-amplitude, amplitude, shape, device=self.device)
-            reset_pos = self.default_dof_pos + pos_noise * self.position_control_mask
+        reset_pos = self._sample_reset_positions(env_ids)
 
         # Stay safely inside finite hard limits for position-controlled joints.
         lower = self.dof_pos_limits[:, 0].unsqueeze(0) + 0.02
@@ -577,13 +581,37 @@ class LeggedRobot(BaseTask):
             zero_velocity=True,
         )
 
-    
+    def _sample_reset_positions(self, env_ids):
+        shape = (len(env_ids), self.num_dof)
+        relative = getattr(self.cfg.init_state, "relative_joint_position_noise", 0.0)
+        if relative:
+            scale = torch.empty(shape, device=self.device).uniform_(1.0 - relative, 1.0 + relative)
+            return self.default_dof_pos * scale
+        amplitude = self.cfg.init_state.joint_position_noise
+        noise = gs_rand_float(-amplitude, amplitude, shape, device=self.device)
+        return self.default_dof_pos + noise * self.position_control_mask
+
     def _reset_root_states(self, env_ids):
         cfg = self.cfg.init_state
         n = len(env_ids)
         angles = (2 * torch.rand((n, 3), device=self.device) - 1) * torch.tensor(cfg.orientation_noise, device=self.device)
         nominal = torch.tensor(cfg.rot, device=self.device).expand(n, -1)
-        self.robot.set_quat(transform_quat_by_quat(xyz_to_quat(angles), nominal), envs_idx=env_ids)
+        quat = transform_quat_by_quat(xyz_to_quat(angles), nominal)
+        if self.height_samples is not None:
+            pos = torch.tensor(cfg.pos, device=self.device).expand(n, -1).clone()
+            if self.current_terrain_type == "mild":
+                kinds = torch.multinomial(self.terrain_probabilities, n, replacement=True)
+                forced = self.terrain_reset_kind[env_ids]
+                kinds = torch.where(forced >= 0, forced, kinds)
+                self.terrain_kind[env_ids] = kinds
+                pos[:, :2] += self.terrain_starts[kinds]
+            height, normal = self.terrain_surface(pos[:, :2])
+            # Shortest world rotation taking up to the local surface normal.
+            align = torch.stack((1 + normal[:, 2], -normal[:, 1], normal[:, 0], torch.zeros_like(height)), dim=-1)
+            quat = transform_quat_by_quat(quat, torch.nn.functional.normalize(align, dim=-1))
+            pos[:, 2] += height
+            self.robot.set_pos(pos, envs_idx=env_ids)
+        self.robot.set_quat(quat, envs_idx=env_ids)
         vel = torch.zeros((n, self.robot.n_dofs), device=self.device)
         vel[:, :3] = gs_rand_float(-cfg.linear_velocity_noise, cfg.linear_velocity_noise, (n, 3), self.device)
         vel[:, 3:6] = gs_rand_float(-cfg.angular_velocity_noise, cfg.angular_velocity_noise, (n, 3), self.device)
@@ -880,6 +908,28 @@ class LeggedRobot(BaseTask):
                 friction_rolling=self.cfg.sim.friction_rolling,
                 friction_torsional=self.cfg.sim.friction_torsional),
         )
+        if terrain_spec.terrain_type != "plane":
+            ground = self.ground_floor_entity
+            self.height_samples = torch.as_tensor(ground.terrain_hf, device=self.device)
+            self.terrain_origin = self.height_samples.new_tensor(terrain_spec.morph.pos)
+            self.terrain_spacing = float(ground.terrain_scale[0])
+            cells = self.height_samples.new_tensor(self.height_samples.shape) - 1
+            self.terrain_upper_xy = self.terrain_origin[:2] + cells * self.terrain_spacing
+        if terrain_spec.terrain_type == "mild":
+            flat, uneven, ramp = self.cfg.terrain.spawn_fractions
+            self.terrain_probabilities = self.height_samples.new_tensor([flat, uneven] + [ramp / 4] * 4)
+            self.terrain_starts = self.height_samples.new_tensor(tuple(MILD_STARTS.values()))
+            self.terrain_kind = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
+            patch = getattr(self.cfg.terrain, "reset_patch", None)
+            kind = -1 if patch is None else tuple(MILD_STARTS).index(patch)
+            self.terrain_reset_kind = torch.full_like(self.terrain_kind, kind)
+
+    def terrain_surface(self, xy):
+        """Privileged world elevation and upward unit normal, never substituted for gravity."""
+        if getattr(self, "height_samples", None) is None:
+            height = torch.zeros_like(xy[..., 0])
+            return height, xy.new_tensor([0., 0., 1.]).expand(*height.shape, 3)
+        return heightfield_surface(xy, self.height_samples, self.terrain_origin, self.terrain_spacing)
 
     def _create_envs(self):
         """Load the selected robot, preserving configured fixed contact links."""
@@ -1232,7 +1282,8 @@ class LeggedRobot(BaseTask):
 
     #------------ reward functions----------------
     def _reward_lin_vel_z(self):
-        # Penalize z axis base linear velocity
+        if self.height_samples is not None:
+            return self.terrain_normal_velocity.square()
         return torch.square(self.base_lin_vel[:, 2])
     
     def _reward_ang_vel_xy(self):
@@ -1245,7 +1296,7 @@ class LeggedRobot(BaseTask):
 
     def _reward_base_height(self):
         # Penalize base height away from target
-        base_height = self.base_pos[:, 2]
+        base_height = self.base_clearance
         return torch.square(base_height - self.cfg.rewards.base_height_target)
     
     def _reward_torques(self): 

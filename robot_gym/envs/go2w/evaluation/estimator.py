@@ -94,7 +94,7 @@ def metrics(data, dt, stop_windows=None):
             stop_windows=windows,
             cross_axis_rms=np.sqrt(np.mean(np.where(data['commands'][valid, j] == 0, actual[valid, j], 0.)**2, axis=0)).tolist(),
             max_tilt_rad=float(np.linalg.norm(data['rpy'][valid, j, :2], axis=1).max()),
-            min_height_m=float(data['position'][valid, j, 2].min()),
+            min_height_m=float(data.get('base_clearance', data['position'][..., 2])[valid, j].min()),
             saturation_fraction=float((abs(data['actions'][valid, j]) >= 1.-1e-6).mean()),
             falls=int(data['fallen'][valid, j].sum()),
             abnormal_contact_ticks=int((data['contacts'][valid, j] > 0).sum())))
@@ -160,7 +160,8 @@ def evaluate_estimator(args):
     declaration.update(panel='three_way_review' if three_way else 'pilot',
         stop_definitions='component RMS = sqrt(mean(v_xy**2)); planar-speed RMS = sqrt(mean(vx**2+vy**2)); final windows are last 1 s',
         settling='planar <=.02 m/s and abs(body yaw rate)<=.03 rad/s continuously to window end for >=.25 s; diagnostic only',
-        noise_assumptions='Synthetic uniform sensor noise, not measured IMU statistics. No extra sensor bias. Nominal physics in both conditions.',
+        noise_assumptions=('Measured quiet residual blocks, gyro session bias, encoder speed offsets and bounded moving uncertainty.'
+                           if getattr(cfg.noise, 'quiet_trace', None) else 'Saved uniform sensor noise. No extra bias.'),
         push_time_s=push_time, duration_s=duration)
     if three_way:
         declaration['sequence'] = '0-1.4 stand; 1.4-4.6 ramp/hold; 4.6-10.6 exact zero; 10.6-13.6 reverse half; 13.6-16 original half; 16-26 exact zero. 10 Hz commands; stress push at 20.4 s.'
@@ -214,6 +215,7 @@ def evaluate_estimator(args):
         assert torch.equal(rng, after_rng), 'Getter consumed sensor RNG'
         env.reset_idx(torch.tensor([0], device=env.device))
         torch.testing.assert_close(env.sensor_history.history[1:], history[1:], rtol=0., atol=0.)
+        env._update_robot_state()
         env.compute_observations()  # Same-tick selective reset, as used by precision_dr.
         torch.testing.assert_close(env.sensor_history.history[1:], history[1:], rtol=0., atol=0.)
         torch.testing.assert_close(env.sensor_history.history[0], env.sensor_history.history[0, -1:].expand_as(history[0]), rtol=0., atol=0.)
@@ -245,7 +247,7 @@ def evaluate_estimator(args):
                     torch.testing.assert_close(state_at_start, initial_state, rtol=0., atol=0.)
                 policy = inference_policy(runner, env, source)
                 data = {k: [] for k in ('histories', 'estimate', 'target', 'commands', 'velocity', 'angular',
-                    'position', 'rpy', 'actions', 'fallen', 'contacts', 'reset', 'reset_frames',
+                    'position', 'base_clearance', 'rpy', 'actions', 'fallen', 'contacts', 'reset', 'reset_frames',
                     'wheel_speed', 'leg_target', 'wheel_target', 'valid')}
                 active = torch.ones(n, dtype=torch.bool, device=env.device)
                 with torch.inference_mode():
@@ -279,7 +281,7 @@ def evaluate_estimator(args):
                         data['wheel_target'].append(targets[:, env.wheel_action_indices].clamp(
                             -env.cfg.control.wheel_velocity_target_limit, env.cfg.control.wheel_velocity_target_limit).clone())
                         for key, field in (('velocity', 'base_lin_vel'), ('angular', 'base_ang_vel'), ('position', 'base_pos'),
-                                           ('rpy', 'rpy'), ('actions', 'actions'), ('fallen', 'fallen')):
+                                           ('base_clearance', 'base_clearance'), ('rpy', 'rpy'), ('actions', 'actions'), ('fallen', 'fallen')):
                             data[key].append(state[field].clone())
                         data['contacts'].append((state['nonfoot_contact_count'] + state['undesired_self_pair_count']).clone())
                 arrays = {k: torch.stack(v).cpu().numpy() for k, v in data.items()}

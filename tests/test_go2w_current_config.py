@@ -137,10 +137,13 @@ class CurrentConfig(unittest.TestCase):
         env.dof_vel = torch.zeros_like(env.dof_pos)
         env.robot = Mock()
         env._randomize_pd_gains = Mock()
-        with patch('robot_gym.envs.base.legged_robot.gs_rand_float',
-                   side_effect=lambda low, high, shape, device: torch.full(shape, .02)):
-            env._reset_dofs(torch.arange(3))
-        torch.testing.assert_close(env.dof_pos, env.default_dof_pos.expand(3, -1) + .02 * env.position_control_mask)
+        env.joint_names = names
+        env._init_stand_resets()
+        env.reset_kind_override = torch.tensor([0, 1, 2])
+        env._reset_dofs(torch.arange(3))
+        observed_error = (env.dof_pos - env.default_dof_pos)[:, env.leg_action_indices].clone()
+        torch.testing.assert_close(observed_error[0], torch.zeros(12))
+        self.assertTrue((observed_error[1:, 0].abs() >= .02).all())
         nominal = env.default_dof_pos.clone()
         env.action_history = torch.zeros(3, 3, 16)
         env.action_delay_steps = torch.tensor([0, 1, 2])
@@ -171,10 +174,37 @@ class CurrentConfig(unittest.TestCase):
         env.reference_pose_scales = torch.tensor([.08, .12, .12] * 4)
         env.compute_observations()
         self.assertEqual(env.obs_buf.shape, (3, 58))
-        torch.testing.assert_close(env.obs_buf[:, 12:24], torch.full((3, 12), .02))
-        self.assertTrue((env._reward_reference_pose() > 0).all())
+        torch.testing.assert_close(env.obs_buf[:, 12:24], observed_error)
+        self.assertTrue((env._reward_reference_pose()[1:] > 0).all())
         env.dof_pos[:] = nominal
         torch.testing.assert_close(env._reward_reference_pose(), torch.zeros(3))
+
+    def test_signed_stand_templates_and_selective_reset_mix(self):
+        torch.manual_seed(31)
+        env = sampler_fixture(6000)
+        # Deliberately permute the policy order to catch positional template mapping.
+        env.joint_names = list(reversed(env.cfg.asset.joint_names))
+        env.leg_action_indices = [i for i, name in enumerate(env.joint_names) if '_foot_' not in name]
+        env.default_dof_pos = torch.tensor([[env.cfg.init_state.default_joint_angles[n] for n in env.joint_names]])
+        env._init_stand_resets()
+        rows = torch.arange(1, env.num_envs)
+        env.reset_kind[0] = 9
+        residual = env._sample_reset_positions(rows) - env.default_dof_pos
+        kind = env.reset_kind[rows]
+        torch.testing.assert_close(kind.bincount().float() / len(rows), torch.tensor([.5, .4, .1]), atol=.025, rtol=0.)
+        self.assertEqual(env.reset_kind[0], 9)
+        self.assertTrue((residual[kind == 0] == 0.).all())
+        hips = residual[:, env.hip_indices]
+        self.assertTrue((hips[kind > 0].sign() == torch.tensor([1, -1, 1, -1])).all())
+        self.assertTrue((hips[kind == 1, :2].abs() < .08).all())
+        self.assertTrue((hips[kind == 1, 2:].abs() > .09).all())
+        self.assertTrue((hips[kind == 1].abs() < .18).all())
+        self.assertTrue(((hips[kind == 2].abs() >= .20).sum(1) == 1).all())
+        self.assertTrue((hips.abs() <= .30).all())
+        # All eight flexion residuals must belong to one source, including the side-specific thigh signs.
+        joints = [i for i in env.leg_action_indices if i not in env.hip_indices]
+        same = torch.isclose(residual[kind != 0][:, None, joints], env.reset_templates[None, :, joints], atol=1e-6)
+        self.assertTrue(same.all(2).any(1).all())
 
     def test_all_family_overrides_and_core_edge_reserve(self):
         families = torch.arange(7).repeat_interleave(64)
@@ -184,14 +214,20 @@ class CurrentConfig(unittest.TestCase):
         self.assertEqual(core.tolist(), torch.tensor([[-.3, 1.], [-.3, .3], [-1., 1.]]).tolist())
         for kind in (0, 1, 2):
             torch.manual_seed(310 + kind)
+            env.commands.zero_()  # Each draw begins at rest; releases are tested separately.
             with patch('torch.multinomial', side_effect=[families, torch.full_like(families, kind)]):
                 env._resample_commands(torch.arange(len(families)))
             c, f = env.commands, families
             self.assertTrue(((c >= reserve[:, 0]) & (c <= reserve[:, 1])).all())
             outside = (c < core[:, 0]) | (c > core[:, 1])
-            ordinary = (f != 0) & (f != 4)
+            isolated = (f == 1) | (f == 3) | (f == 5)
             self.assertTrue((outside.sum(1) <= 1).all())
-            self.assertTrue((outside.sum(1)[ordinary] == (1 if kind == 2 else 0)).all())
+            self.assertTrue((outside.sum(1)[isolated] == (1 if kind == 2 else 0)).all())
+            self.assertFalse(outside[~isolated].any())
+            mixed = c[(f == 2) | (f == 6)].abs()
+            sampling = env.cfg.commands.sampling
+            speed = mixed[:, :2].sum(1) + mixed[:, 2] * sampling['wheel_half_track_m']
+            self.assertTrue((speed <= sampling['mixed_wheel_budget_m_s'] + 1e-6).all())
             self.assertTrue((c[f == 0] == 0).all())
             self.assertTrue((c[f == 1, 1:] == 0).all())
             self.assertTrue((c[f == 2, 1] == 0).all())
@@ -222,6 +258,14 @@ class CurrentConfig(unittest.TestCase):
              patch('robot_gym.envs.go2w.go2w_env.navigation_commands', return_value=(c.clone(), torch.zeros(6, dtype=torch.long))):
             env._resample_commands(torch.arange(6))
         torch.testing.assert_close(env.commands, c, rtol=0, atol=0)
+
+    def test_release_from_each_direction_includes_settling_time(self):
+        env = sampler_fixture(6)
+        env.commands[:] = torch.cat((torch.eye(3), -torch.eye(3)))
+        env.cfg.commands.sampling['release_probability'] = 1.
+        env._resample_commands(torch.arange(6))
+        self.assertFalse(env.commands.any())
+        self.assertTrue((env.command_steps_left >= 3 / env.dt).all())
 
     def test_push_tiers_explicit_strong_branch_and_norm(self):
         cfg, _, _ = resolved()
@@ -259,7 +303,8 @@ class CurrentConfig(unittest.TestCase):
         env.training_diagnostics = Mock()
         env.robot, env.base_link_idx = Mock(), 2
         torch.manual_seed(90)
-        with patch('torch.rand', return_value=torch.tensor([[.1, .5, .0], [.82, .5, .25], [.99, .5, .5]])):
+        with patch('torch.rand', side_effect=[torch.tensor([[.1, .5, .0], [.82, .5, .25], [.99, .5, .5]]),
+                                             torch.ones(3), torch.tensor([.1, .1, .9])]):
             env._sample_pushes()
         original = env.push_force.clone()
         torch.testing.assert_close(original[:, 0].norm(dim=1), torch.tensor([35., 75., 125.]))
@@ -274,7 +319,10 @@ class CurrentConfig(unittest.TestCase):
             call = env.robot.apply_links_external_wrench.call_args.kwargs
             self.assertEqual(call['links_idx_local'], [2])
             self.assertEqual(str(call['ref']), str(__import__('genesis').link_ref_frame.link_COM))
-            self.assertTrue((call['torque'] == 0).all())
+            arm = torch.zeros_like(original)
+            arm[:2, :, 2] = .14
+            expected_torque = torch.cross(arm, original, dim=-1) * (tick < duration)[:, None, None]
+            torch.testing.assert_close(call['torque'], expected_torque)
             torch.testing.assert_close(call['force'], original * (tick < duration)[:, None, None])
             impulse += call['force'][:, 0].norm(dim=1) * env.cfg.sim.dt
         torch.testing.assert_close(impulse, env.push_event_impulse_ns)

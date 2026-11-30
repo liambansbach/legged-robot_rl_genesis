@@ -322,6 +322,8 @@ def diagnostic_metrics(
 
 
 def use_physics_diagnostics(args):
+    if args.eval_mode == "recovery_screen":
+        return False
     if args.eval_mode == "sensor_sustained":
         return False  # Attach the existing recorder only to informative cases.
     if args.eval_mode == "transfer_screen":
@@ -377,9 +379,13 @@ def evaluate(args):
         raise ValueError(f"Refusing to overwrite evaluation evidence: {out}")
     original_cfg = class_to_dict(cfg)
     reference = {"saved_config": args.resolved_config_path, "sha256": sha256(args.resolved_config_path)}
-    cfg.env.num_envs = (
-        args.num_envs or {"nominal": 1, "sustained": 1, "sensor_sustained": 1, "closed_loop": 1, "precision_screen": 1, "precision_dr": 8, "transfer_screen": 1, "bank": 32, "equilibrium": 3}[args.eval_mode]
-    )
+    if args.eval_mode == "recovery_screen":
+        from .recovery import configure_screen
+        configure_screen(cfg, args)
+    else:
+        cfg.env.num_envs = (
+            args.num_envs or {"nominal": 1, "sustained": 1, "sensor_sustained": 1, "closed_loop": 1, "precision_screen": 1, "precision_dr": 8, "transfer_screen": 1, "bank": 32, "equilibrium": 3}[args.eval_mode]
+        )
     cfg.env.episode_length_s = max(
         20.0, 4 * args.steps * cfg.sim.dt * cfg.control.decimation
     )
@@ -432,7 +438,10 @@ def evaluate(args):
         env, args=args, train_cfg=train_cfg, save_config=False
     )
     from robot_gym.utils.velocity_estimator import inference_policy
-    policy = inference_policy(runner, env, getattr(args, "velocity_source", None))
+    if args.eval_mode != "recovery_screen":
+        policy = inference_policy(runner, env, getattr(args, "velocity_source", None))
+    elif args.velocity_source is None and cfg.velocity_estimator:
+        velocity_source = ["truth", "estimated"]
     out.mkdir(parents=True, exist_ok=True)
     if use_physics_diagnostics(args):
         env.physics_diagnostics = PhysicsDiagnostics(env)
@@ -457,6 +466,13 @@ def evaluate(args):
         ),
     )
     write_json(out / "loaded_properties.json", loaded_properties(env))
+    if args.eval_mode == "recovery_screen":
+        from .recovery import evaluate_recovery
+        try:
+            evaluate_recovery(env, runner, args, out)
+        finally:
+            gs.destroy()
+        return
     if args.eval_mode in ("closed_loop", "precision_screen", "precision_dr", "transfer_screen", "sensor_sustained"):
         from .diagnostic_bank import evaluate_closed_loop, evaluate_precision
 
@@ -581,6 +597,7 @@ def evaluate(args):
                     "wheel_link_quat_wxyz",
                     "base_heading",
                     "base_position",
+                    "base_clearance",
                     "dof_position",
                     "dof_velocity",
                     "base_linear_velocity_body",
@@ -594,7 +611,7 @@ def evaluate(args):
                         state["commands"],
                         velocity,
                         state["rpy"][:, :2],
-                        state["base_pos"][:, 2:3],
+                        state["base_clearance"][:, None],
                         done[:, None].float(),
                         state["nonfoot_contact_count"][:, None],
                         (

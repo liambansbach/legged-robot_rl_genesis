@@ -250,6 +250,8 @@ class VelocityEstimatorTests(unittest.TestCase):
     def test_native_ppo_stores_effective_inputs_and_recomputes_after_update(self):
         _, obs, alg = algorithm('finetune')
         estimator_before = copy.deepcopy(alg.estimator.state_dict())
+        actor_weights = {name: param.detach().clone() for name, param in alg.actor.named_parameters()
+                         if name.endswith('.weight')}
         with torch.inference_mode():
             expected, _ = alg.velocity_input(obs['estimator_history'])
             for _ in range(2):
@@ -262,6 +264,8 @@ class VelocityEstimatorTests(unittest.TestCase):
             alg.compute_returns(obs)
         alg.update()
         self.assertEqual(alg.stage_counts['finetune_updates'], 1)
+        self.assertTrue(any(not torch.equal(param, actor_weights[name])
+                            for name, param in alg.actor.named_parameters() if name in actor_weights))
         self.assertFalse(torch.equal(estimator_before['network.0.weight'], alg.estimator.state_dict()['network.0.weight']))
         with torch.inference_mode():
             alg.act(obs)  # Same runner-retained history, NEW estimate.

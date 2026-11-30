@@ -102,15 +102,16 @@ def manifest(root, checkpoint, urdf, env_cfg, train_cfg, overrides, reference):
             "control_torques": "Genesis get_dofs_control_force: recomputed current-state control force, force-range clamped; not stored integration impulse",
             "substeps": "max absolute control-force API reading after each of four 0.005 s scene steps",
             "heading": "atan2 of world projection of body +X",
-            "clearance": "URDF finite cylinder envelope to z=0; not rounded hardware tire or exact solver manifold",
+            "clearance": "Signed normal distance of the URDF finite cylinder to the local collision-surface tangent",
         },
     }
 
 
 def summed_normal_force(contacts, wheel_link_indices):
-    """Sum |world Fz| on the wheel side of ground-only contact pairs, before thresholding."""
+    """Sum normal load on each wheel side; historical flat replays use world Fz."""
     links = torch.cat((contacts["link_a"], contacts["link_b"]), dim=1)
-    forces = torch.cat((contacts["force_a"], contacts["force_b"]), dim=1)[..., 2].abs()
+    forces = (contacts["normal_load"].repeat(1, 2) if "normal_load" in contacts else
+              torch.cat((contacts["force_a"], contacts["force_b"]), dim=1)[..., 2].abs())
     valid = torch.cat((contacts["valid_mask"], contacts["valid_mask"]), dim=1)
     match = links[..., None] == wheel_link_indices.view(1, 1, -1)
     return (forces[..., None] * (match & valid[..., None])).sum(dim=1)
@@ -135,15 +136,38 @@ def wheel_axles_body(base_quat, wheel_quat, joint_axes):
     return rotate_wxyz(inverse[..., None, :], rotate_wxyz(wheel_quat, joint_axes))
 
 
-def cylinder_clearance(link_pos, link_quat, offset, local_axis, radius, half_width):
+def cylinder_clearance(link_pos, link_quat, offset, local_axis, radius, half_width,
+                       surface=None, vertical=False):
+    """Signed gap along the local face normal (or vertical translation to contact)."""
     center = link_pos + rotate_wxyz(link_quat, offset)
     axis = rotate_wxyz(link_quat, local_axis)
-    uz = axis[..., 2].clamp(-1, 1)
-    return (
-        center[..., 2]
-        - radius * (1 - uz.square()).clamp_min(0).sqrt()
-        - half_width * uz.abs()
-    )
+    if surface is None:
+        distance, alignment, nz = center[..., 2], axis[..., 2], 1.
+    else:
+        height, normal = surface(center[..., :2])
+        nz = normal[..., 2]
+        distance = (center[..., 2] - height) * nz
+        alignment = (axis * normal).sum(dim=-1)
+    alignment = alignment.clamp(-1, 1)
+    gap = distance - radius * (1 - alignment.square()).sqrt() - half_width * alignment.abs()
+    return gap / nz if vertical else gap
+
+
+def contact_lateral_speed(contacts, wheel_ids, origin, velocity, angular_velocity, axle):
+    """Per-wheel load-weighted RMS lateral material-point speed at actual solver contacts."""
+    wheel_ids = torch.as_tensor(wheel_ids, device=origin.device)
+    matches = (contacts["link_a"][..., None] == wheel_ids) | (contacts["link_b"][..., None] == wheel_ids)
+    # Unmatched slots gather wheel 0 but carry zero weight.
+    wheel = matches.to(torch.int32).argmax(dim=-1)
+    env = torch.arange(origin.shape[0], device=origin.device)[:, None]
+    r = contacts["position"] - origin[env, wheel]
+    v = velocity[env, wheel] + torch.linalg.cross(angular_velocity[env, wheel], r)
+    normal, axis = contacts["normal"], axle[env, wheel]
+    lateral = torch.nn.functional.normalize(axis - normal * (axis * normal).sum(-1, keepdim=True), dim=-1)
+    speed2 = (v * lateral).sum(dim=-1).square()
+    load = torch.where(matches & contacts["valid_mask"][..., None], contacts["normal_load"][..., None], 0.)
+    weighted = torch.where(load > 0, load * speed2[..., None], 0.)
+    return (weighted.sum(dim=1) / load.sum(dim=1).clamp_min(1e-8)).sqrt()
 
 
 def link_reposition_velocity(link_pos, link_vel, base_pos, base_quat, base_vel_body, base_ang_body):
