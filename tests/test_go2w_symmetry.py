@@ -92,6 +92,9 @@ class SymmetryTests(unittest.TestCase):
         env.cfg, env.dt = self.cfg, .02
         env.num_obs = self.cfg.env.num_observations
         env.phase = torch.tensor([.125])
+        env.hip_obs_columns = [12, 15, 18, 21]
+        env.gait_state = torch.zeros(1, 3)
+        env.next_gait_state = torch.zeros_like(env.gait_state)
         env.command_steps_left = torch.tensor([17])
         env.command_resampling_enabled = True
         env.straight_reference = StraightMotionReference(1, "cpu", self.cfg.straight_motion)

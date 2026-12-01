@@ -131,26 +131,37 @@ class InferenceTests(unittest.TestCase):
         self.assertEqual(result()['count'], 1)
 
     def test_sustained_stand_requires_motion_posture_and_balance_to_settle(self):
-        from robot_gym.envs.go2w.evaluation.recovery import stand_outcome
+        from robot_gym.envs.go2w.evaluation.recovery import outside_stand_limits, stand_outcome
         n = 30
         speed = np.zeros((n, 3))
         rates = np.zeros((n, 3))
         rpy = np.zeros((n, 3))
         rpy[:, 1] = np.deg2rad(4)
         hip = np.zeros((n, 4))
-        gate = np.zeros(n, dtype=bool)
-        limits = dict(hip_exit_rad=.06, tilt_exit_rad=.13, rate_exit_rad_s=.35)
+        normal_z = np.ones(n)
         def result(censored=False):
-            return stand_outcome(speed, rates, rpy, hip, gate, limits, .02, censored)
+            return stand_outcome(speed, rates[:, 2], outside_stand_limits(rates, rpy, hip, normal_z), .02, censored)
         self.assertTrue(result()['settled_at_end'])
         hip[-13, 0] = .08
         self.assertFalse(result()['settled_at_end'])
         hip[-13, 0] = 0.
-        gate[-14] = True
+        rates[-14, 0] = .4
         self.assertAlmostEqual(result()['sustained_settle_after_s'], .36)
         self.assertFalse(result(censored=True)['settled_at_end'])
         speed[-1, 0] = .03
         self.assertFalse(result()['settled_at_end'])
+
+    def test_explicit_recovery_contact_fixture_retains_saved_contract(self):
+        from robot_gym.envs.go2w.evaluation.recovery import configure_screen
+        cfg = SimpleNamespace(config_version=6, phase_observation_mode='command_demand',
+                              sim=SimpleNamespace(friction_cone='pyramidal'), terrain=SimpleNamespace(),
+                              env=SimpleNamespace())
+        configure_screen(cfg, SimpleNamespace(num_envs=None, screen_physics='saved'))
+        self.assertEqual(cfg.sim.friction_cone, 'pyramidal')
+        self.assertFalse(hasattr(cfg.sim, 'impratio'))
+        configure_screen(cfg, SimpleNamespace(num_envs=None, screen_physics='current'))
+        self.assertEqual((cfg.sim.friction_cone, cfg.sim.impratio), ('elliptic', 100.))
+        self.assertEqual((cfg.config_version, cfg.phase_observation_mode), (6, 'command_demand'))
 
     def test_recovery_screen_counts_cross_segment_steps_and_censors_a_fall(self):
         from robot_gym.envs.go2w.evaluation.recovery import case_metrics
@@ -163,6 +174,8 @@ class InferenceTests(unittest.TestCase):
         data.update({key: np.zeros((n, 1)) for key in ('valid', 'phase', 'posture_correction',
                     'balance_catch', 'recovering', 'failure', 'fallen', 'nonfinite', 'base_clearance')})
         data['valid'][:] = 1
+        data['ground_normal_z'] = np.ones((n, 1))
+        data['clock_amplitude'] = np.zeros((n, 1))
         data['phase'][10:20] = 1
         data['phase'][20:] = 2
         data['wheel_center_body'] = np.zeros((n, 1, 4, 3))
@@ -170,6 +183,7 @@ class InferenceTests(unittest.TestCase):
         data['wheel_normal_force'][8:11, 0, 0] = 0.
         data['wheel_clearance'][8:11, 0, 0] = .009
         data['dof_pos'][7:11, 0, 0] = .14
+        data['desired_swing'][1:4, 0, 2] = .5     # A genuine zero-command correction request.
         data['dof_pos'][11, 0, 0] = .04
         data['rpy'][:, 0, 0] = np.deg2rad(4)
         data['rpy'][:, 0, 2] = np.pi/2
@@ -192,6 +206,7 @@ class InferenceTests(unittest.TestCase):
         result = case_metrics(data, env, 0, dict(q=np.zeros((1, 16)), pos=np.zeros((1, 3))))
         self.assertEqual(result['takeover']['completed_zero_command_steps'], 1)
         self.assertEqual(result['takeover']['posture_correction_steps'], 1)
+        self.assertEqual(result['takeover']['missed_swing_windows'], 1)
         self.assertEqual(result['takeover']['zero_steps_with_hip_offset'], 1)
         self.assertAlmostEqual(result['takeover']['median_step_hip_error_reduction_rad'], .10)
         self.assertEqual(result['takeover']['corrective_landings']['assessed'], 0)
@@ -200,6 +215,8 @@ class InferenceTests(unittest.TestCase):
         self.assertAlmostEqual(result['takeover']['final_base_tilt_rms_deg'], 4.)
         self.assertAlmostEqual(result['takeover']['final_hip_mirror_rms_rad'],
                                np.sqrt((7 * .10**2 + 3 * .04**2) / 20))
+        np.testing.assert_allclose(result['takeover']['hip_error_reduction_by_load_rad']['loaded'],
+                                   [-.14, -.1, 0., 0.])
         self.assertEqual(result['command']['completed_steps'], 0)
         self.assertEqual(result['command']['missed_swing_windows'], 2)
         self.assertEqual(result['command']['swing_windows'], 2)
@@ -217,7 +234,10 @@ class InferenceTests(unittest.TestCase):
 
         data['failure'][-1] = data['fallen'][-1] = 0
         data['dof_pos'][20:, 0, 0] = .08
-        data['stand_hip_error'] = np.full((n, 1, 4), .04)
+        data['recovering'][20:] = True  # Task-specific training latch must not affect the fixed screen.
+        result = case_metrics(data, env, 0, dict(q=np.zeros((1, 16)), pos=np.zeros((1, 3))))
+        self.assertFalse(result['stand_outcome']['settled_at_end'])
+        data['ground_normal_z'][20:] = np.cos(np.deg2rad(4))
         result = case_metrics(data, env, 0, dict(q=np.zeros((1, 16)), pos=np.zeros((1, 3))))
         self.assertTrue(result['stand_outcome']['settled_at_end'])
         self.assertAlmostEqual(result['release']['final_hip_error_rad'][0], .08)

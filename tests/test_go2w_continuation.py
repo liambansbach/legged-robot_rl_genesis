@@ -74,12 +74,16 @@ class TrainingInitialization(unittest.TestCase):
         configure_screen(replay, self.args())
         self.assertEqual(replay.rewards.recovery['hip_enter_rad'], .10)
         self.assertEqual(replay.rewards.recovery['hip_exit_rad'], .06)
+        self.assertEqual((replay.rewards.recovery['rate_enter_rad_s'], replay.rewards.recovery['rate_exit_rad_s']),
+                         (.85, .35))
         with patch.object(sys, 'argv', ['train', '--task', 'go2w', '--init_stage_from', str(parent)]):
             args = get_args()
         cfg, train = task_registry.get_cfgs('go2w')
         cfg, train = update_cfg_from_args(cfg, train, args)
         validate_training(args, cfg, train)
-        self.assertEqual(cfg.config_version, 7)
+        self.assertEqual(cfg.config_version, 8)
+        self.assertEqual(cfg.training_resume['phase_observation_mode'], 'command_demand')
+        self.assertEqual(cfg.phase_observation_mode, 'command_or_posture')
         self.assertIsNone(cfg.velocity_estimator)
         self.assertEqual(train.runner.checkpoint_load_cfg, dict(actor=True, critic=False, optimizer=False, iteration=False))
         self.assertEqual((train.runner.resume, train.algorithm.schedule, train.algorithm.learning_rate),
@@ -107,11 +111,14 @@ class TrainingInitialization(unittest.TestCase):
     def test_schema6_resume_preserves_the_indoor_truth_objective(self):
         old = self.saved['env_cfg']
         old['config_version'] = 6
+        old['physics_state_version'] = 2
+        old['phase_observation_mode'] = 'command_demand'
+        del old['phase_guidance']['posture_gate_rad']
+        del old['sim']['impratio']
+        old['sim']['friction_cone'] = 'pyramidal'
         old['phase_guidance']['apex_m'] = .05
         rewards = old['rewards']
         del rewards['scrub_speed_scale_m_s']
-        del rewards['phase_objective']['correction_clearance_m']
-        del rewards['phase_objective']['unload_share']
         rewards['phase_objective']['clearance_scale_m'] = .04
         rewards['recovery'].update(hip_enter_rad=.10, hip_exit_rad=.06, posture_scrub_fraction=.35,
                                    moving_catch_cost=2.)

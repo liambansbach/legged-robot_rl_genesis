@@ -90,8 +90,8 @@ class GO2WCfg(BaseConfig):
         self.rewards.phase_objective["wheel_thigh_dx_reference_m"] = list(dx)
         self.commands.sampling["wheel_half_track_m"] = (centers[0][1] - centers[1][1]) / 2
 
-    config_version = 7
-    physics_state_version = 2
+    config_version = 8
+    physics_state_version = 3
     seed = 1
     training_resume = None
     velocity_estimator = None
@@ -260,8 +260,6 @@ class GO2WCfg(BaseConfig):
             'height_tolerance_m': 0.015,
             'height_scale_m': 0.05,
             'clearance_scale_m': 0.035,
-            'correction_clearance_m': 0.04,
-            'unload_share': 0.15,  # Fraction of corrective progress available before lift-off.
             'corridor_stance_m': 0.04,
             'corridor_swing_m': 0.09,
             'corridor_scale_m': 0.05,
@@ -275,10 +273,9 @@ class GO2WCfg(BaseConfig):
         recovery = {
             'hip_enter_rad': .075, 'hip_exit_rad': .045, 'hip_persistence_s': .20,
             'tilt_enter_rad': .18, 'tilt_exit_rad': .13,
-            'rate_enter_rad_s': .85, 'rate_exit_rad_s': .35, 'settle_s': .20,
+            'rate_enter_rad_s': 1.2, 'rate_exit_rad_s': .7, 'settle_s': .20,
             'free_joint_fraction': .10, 'wheel_rate_fraction': .05,
             'relief_period_s': .8,
-            'moving_catch_cost': 3.,  # Covers skipping a nominal loaded swing at peak demand.
             'hip_load_threshold_nm': 10.,  # Descriptive load-duration threshold.
         }
         class scales:
@@ -317,8 +314,9 @@ class GO2WCfg(BaseConfig):
         'apex_m': 0.06,
         'offsets': {'FL_foot': 0.0, 'FR_foot': 0.5, 'RL_foot': 0.5, 'RR_foot': 0.0},
         'randomize_reset': False,
+        'posture_gate_rad': [.045, .075],  # Measured hip offset at zero command, start/full.
     }
-    phase_observation_mode = 'command_demand'
+    phase_observation_mode = 'command_or_posture'
     # Training supervision only. Any changed command, including speed-only,
     # starts a segment; repeated identical values never move the reference.
     straight_motion = {
@@ -363,6 +361,8 @@ class GO2WCfg(BaseConfig):
 
     class sim(LeggedRobotCfg.sim):
         integrator = 'approximate_implicitfast'
+        friction_cone = 'elliptic'
+        impratio = 100.
         enable_self_collision = True
         batch_links_info = True
         batch_dofs_info = True
@@ -407,6 +407,8 @@ def add_arguments(parser):
     parser.add_argument("--init_stage_from", metavar="CHECKPOINT.pt",
                         help="Start truth PPO with the saved actor and normalizer, a fresh critic and Adam")
     parser.add_argument("--eval_mode", choices=("nominal", "recovery_screen"), default="nominal")
+    parser.add_argument("--screen_physics", choices=("saved", "current"), default="saved",
+                        help="Wheel contact model for the recovery screen; saved uses the selected run")
 
 
 def restore_saved_config(saved):
@@ -427,7 +429,7 @@ def restore_saved_config(saved):
         env['rewards']['common_tracking'].setdefault('precision_kernel', 'gaussian')
     active = {k for k, v in env["rewards"]["scales"].items() if v}
     expected = set(class_to_dict(GO2WCfg().rewards.scales))
-    if active != expected or env.get("phase_observation_mode") != "command_demand":
+    if active != expected:
         raise ValueError("Unsupported saved Go2-W reward/phase contract; use its historical source checkout")
 
     # Older saved configurations predate exactly these optional settings.
@@ -447,6 +449,8 @@ def restore_saved_config(saved):
     }, 7: {
         "env_cfg.rewards.scrub_speed_scale_m_s", "env_cfg.rewards.phase_objective.correction_clearance_m",
         "env_cfg.rewards.phase_objective.unload_share",
+    }, 8: {
+        "env_cfg.sim.impratio", "env_cfg.phase_guidance.posture_gate_rad",
     }}
     excluded = {field: version for version, fields in introduced.items() if env["config_version"] < version
                 for field in fields}
@@ -490,7 +494,7 @@ def restore_saved_config(saved):
 
 
 def critic_width(version):
-    if version not in (2, 3, 4, 5, 6, 7):
+    if version not in (2, 3, 4, 5, 6, 7, 8):
         raise ValueError("Go2-W training schema changed: use the checkpoint's historical source checkout; old rewards/critic inputs will not be replaced by current defaults")
     additional = len(CRITIC_RECOVERY_FIELDS) if version >= 6 else 0
     return 58 + len(CRITIC_REFERENCE_FIELDS) + additional
@@ -502,19 +506,35 @@ def validate_schema(saved):
     width = critic_width(version)
     if (dims.get("num_observations"), dims.get("num_actions"), dims.get("num_privileged_obs")) != (58, 16, width):
         raise ValueError(f"Go2-W schema {version} requires 58 actor inputs, 16 actions and num_privileged_obs={width}")
-    if version >= 6 and (saved.get("physics_state_version") != 2 or not saved["noise"].get("quiet_trace")):
-        raise ValueError(f"Go2-W schema {version} requires physics_state_version=2 and a quiet trace for proprioception")
+    clock = 'command_or_posture' if version == 8 else 'command_demand'
+    if saved.get('phase_observation_mode') != clock:
+        raise ValueError(f"Go2-W schema {version} requires the {clock} clock")
+    physics = 3 if version == 8 else 2
+    if version >= 6 and (saved.get("physics_state_version") != physics or not saved["noise"].get("quiet_trace")):
+        raise ValueError(f"Go2-W schema {version} requires physics_state_version={physics} and a quiet trace")
     if version in (5, 6) and 'posture_scrub_fraction' not in saved['rewards']['recovery']:
         raise ValueError("Missing saved Go2-W posture_scrub_fraction")
+    if version in (6, 7) and 'moving_catch_cost' not in saved['rewards']['recovery']:
+        raise ValueError("Missing historical moving-catch cost")
     if version >= 7:
         rewards = saved['rewards']
         c = rewards['recovery']
         phase = rewards['phase_objective']
-        if not (0 < c['hip_exit_rad'] < c['hip_enter_rad']
-                and 0 < phase.get('correction_clearance_m', 0) <= saved['phase_guidance']['apex_m']
-                and 0 <= phase.get('unload_share', -1) < 1
+        if not (0 < c['hip_exit_rad'] < c['hip_enter_rad'] and 0 < c['rate_exit_rad_s'] < c['rate_enter_rad_s']
                 and 0 < rewards.get('scrub_speed_scale_m_s', 0) < float('inf')):
-            raise ValueError("Invalid Go2-W posture thresholds, corrective lift, unload_share or scrub speed scale")
+            raise ValueError("Invalid Go2-W recovery thresholds or scrub speed scale")
+        if version == 7 and not (0 < phase.get('correction_clearance_m', 0) <= saved['phase_guidance']['apex_m']
+                                 and 0 <= phase.get('unload_share', -1) < 1):
+            raise ValueError("Invalid saved phase-free corrective clearance settings")
+        if version == 8:
+            gate = saved['phase_guidance'].get('posture_gate_rad', [])
+            if len(gate) != 2 or not 0 < gate[0] < gate[1] < math.pi:
+                raise ValueError("Invalid Go2-W posture clock thresholds")
+            if ('moving_catch_cost' in c or {'unload_share', 'correction_clearance_m'} & phase.keys()):
+                raise ValueError("Phase-free correction settings belong to earlier Go2-W schemas")
+            sim = saved['sim']
+            if (sim['friction_cone'], sim.get('impratio'), sim['contact_resolution']) != ('elliptic', 100., 'convex'):
+                raise ValueError("Go2-W physics version 3 requires elliptic friction, impratio=100 and convex contact")
     kernel = saved.get('rewards', {}).get('common_tracking', {}).get('precision_kernel')
     if (version == 2 and kernel not in (None, 'gaussian')
             or version >= 3 and kernel != 'absolute_exponential'):
@@ -561,19 +581,21 @@ def stage_parent(filename):
     fields = ("asset.joint_names", "asset.robot_file", "asset.sha256", "init_state.default_joint_angles",
               "env.num_actions", "env.num_observations", "normalization", "control.action_scale",
               "control.control_type", "control.wheel_velocity_target_limit", "control.stiffness",
-              "control.damping", "control.decimation", "sim.dt", "phase_observation_mode")
+              "control.damping", "control.decimation", "sim.dt")
     for field in fields:
         source, target = parent, current
         for key in field.split("."):
             source, target = getattr(source, key), getattr(target, key)
         if class_to_dict(source) != class_to_dict(target):
             raise ValueError(f"Incompatible stage parent actor contract: {field}")
-    if (parent.phase_guidance["period_s"] != current.phase_guidance["period_s"]
+    if (any(parent.phase_guidance[k] != current.phase_guidance[k] for k in ("period_s", "stance_fraction", "offsets"))
             or class_to_dict(parent_train.actor) != class_to_dict(train.actor)):
-        raise ValueError("Incompatible stage parent actor architecture or clock period")
+        raise ValueError("Incompatible stage parent actor architecture or gait timing")
     return dict(checkpoint=str(checkpoint), checkpoint_sha256=sha256(checkpoint),
                 source_config=str(config_path), source_config_sha256=sha256(config_path),
                 source_config_version=parent.config_version,
+                phase_observation_mode=parent.phase_observation_mode,
+                posture_gate_rad=parent.phase_guidance.get('posture_gate_rad'),
                 state="parent actor, observation normalizer and action std; fresh critic, critic normalizer and Adam; local iteration zero")
 
 
@@ -602,9 +624,6 @@ def validate_training(args, env_cfg, train_cfg):
         if (not math.isclose(env_cfg.rewards.base_height_target, height, abs_tol=1e-9, rel_tol=0.)
                 or not math.isclose(env_cfg.init_state.pos[2], height + SPAWN_CLEARANCE, abs_tol=1e-9, rel_tol=0.)):
             raise ValueError("Go2-W reference height and spawn must derive from the measured URDF")
-    if (env_cfg.phase_observation_mode != "command_demand"
-            or env_cfg.env.num_observations != 58 or env_cfg.env.num_actions != 16):
-        raise ValueError("Go2-W requires the demand-conditioned 58/16 interface")
     if (env_cfg.env.num_privileged_obs != critic_width(env_cfg.config_version)
             or train_cfg.runner.obs_groups != {'actor': ['policy'], 'critic': ['critic']}):
         raise ValueError(f"Go2-W requires an isolated 58-input actor and {critic_width(env_cfg.config_version)}-input critic")

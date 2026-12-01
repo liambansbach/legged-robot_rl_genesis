@@ -74,7 +74,6 @@ def stop_metrics(data, j, first, last, dt):
 
 
 def metrics(data, dt, stop_windows=None):
-    error = data['estimate'] - data['target']
     actual = np.concatenate((data['velocity'][..., :2], data['angular'][..., 2:3]), axis=-1)
     tracking = actual - data['commands']
     stop_windows = stop_windows or [('stop', 4., 6.), ('final_stop', 10., len(actual)*dt)]
@@ -85,13 +84,7 @@ def metrics(data, dt, stop_windows=None):
         paths = [v.get('path_m') for v in windows.values()]
         drifts = [v.get('final_component_drift_rms_m_s') for v in windows.values()]
         valid = data.get('valid', np.ones(actual.shape[:2], dtype=bool))[:, j]
-        e = error[valid, j]
         result.append(dict(
-            estimator_bias_m_s=e.mean(0).tolist(),
-            estimator_rmse_m_s=np.sqrt((e**2).mean(0)).tolist(),
-            estimator_p95_abs_m_s=np.quantile(abs(e), .95, axis=0).tolist(),
-            estimator_max_abs_m_s=abs(e).max(0).tolist(),
-            estimator_lag_s=[None if k is None else k*dt for k in lag_samples(data['estimate'][valid, j], data['target'][valid, j])],
             tracking_rmse=np.sqrt((tracking[valid, j]**2).mean(0)).tolist(),
             stop_path_m=paths, final_stop_drift_rms_m_s=drifts,
             final_stop_planar_speed_rms_m_s=[v.get('final_planar_speed_rms_m_s') for v in windows.values()],
@@ -102,6 +95,12 @@ def metrics(data, dt, stop_windows=None):
             saturation_fraction=float((abs(data['actions'][valid, j]) >= 1.-1e-6).mean()),
             falls=int(data['fallen'][valid, j].sum()),
             abnormal_contact_ticks=int((data['contacts'][valid, j] > 0).sum())))
+        if 'estimate' in data:
+            estimate, target = data['estimate'][valid, j], data['target'][valid, j]
+            e = estimate - target
+            result[-1].update(estimator_bias_m_s=e.mean(0).tolist(), estimator_rmse_m_s=np.sqrt((e**2).mean(0)).tolist(),
+                estimator_p95_abs_m_s=np.quantile(abs(e), .95, axis=0).tolist(), estimator_max_abs_m_s=abs(e).max(0).tolist(),
+                estimator_lag_s=[None if k is None else k*dt for k in lag_samples(estimate, target)])
         if 'wheel_speed' in data:
             zero = (data['commands'][:, j] == 0).all(axis=1) & valid
             rates = np.diff(data['actions'][:, j], axis=0) / dt
@@ -134,7 +133,7 @@ def compare(parent, estimated):
     return dict(passed=all(all(row.values()) for row in checks), per_case=checks)
 
 
-def reset_trial(env, sensor_cfg, seed):
+def reset_trial(env, sensor_cfg, seed, same_clock=True):
     env.sensor_history = SensorHistory(env.num_envs, env.velocity_estimator_spec(), sensor_cfg, env.device)
     if env.cfg.config_version < 6:
         set_seed(seed)
@@ -146,7 +145,8 @@ def reset_trial(env, sensor_cfg, seed):
     env.compute_observations()
     fields = [env.base_pos, env.base_quat, env.dof_pos, env.dof_vel]
     if env.cfg.config_version >= 6:
-        fields.extend((env.obs_buf, env.sensor_history.history.flatten(1)))
+        for frame in (env.obs_buf, env.sensor_history.history):
+            fields.append((frame if same_clock else frame[..., :-2]).flatten(1))
     return torch.cat(fields, dim=1)
 
 
@@ -193,13 +193,19 @@ def evaluate_estimator(args):
     candidate_actor = copy.deepcopy(runner.alg.actor.state_dict())
     candidate_estimator = copy.deepcopy(runner.alg.estimator.state_dict())
     parent_actor = candidate_actor
+    candidate_clock = (cfg.phase_observation_mode, cfg.phase_guidance.get('posture_gate_rad'))
+    parent_clock = candidate_clock
     if args.comparison_checkpoint:
+        from ..go2w_config import stage_parent
+        parent = stage_parent(args.comparison_checkpoint)
+        parent_clock = parent['phase_observation_mode'], parent['posture_gate_rad']
         parent_actor = torch.load(args.comparison_checkpoint, map_location=env.device, weights_only=False)['actor_state_dict']
     elif runner.alg.stage_counts['finetune_updates']:
         raise ValueError("Fine-tuned screen requires --comparison_checkpoint for the immutable truth-driven parent")
     from robot_gym.utils.export import tensor_hash
     declaration['parameter_hashes'] = dict(parent_actor=tensor_hash(parent_actor),
         candidate_actor=tensor_hash(candidate_actor), candidate_estimator=tensor_hash(candidate_estimator))
+    declaration['actor_clocks'] = dict(truth=parent_clock, estimated=candidate_clock)
     write_json(out / 'screen_definition.json', declaration)
     env.command_resampling_enabled = False
     command = torch.tensor(commands, device=env.device)
@@ -232,8 +238,12 @@ def evaluate_estimator(args):
             env.add_noise = condition != 'nominal'
             initial_state = None
             for source, actor_state in (("truth", parent_actor), ("estimated", candidate_actor)):
+                mode, thresholds = parent_clock if source == 'truth' else candidate_clock
+                env.cfg.phase_observation_mode = mode
+                if thresholds is not None:
+                    env.cfg.phase_guidance['posture_gate_rad'] = thresholds
                 runner.alg.actor.load_state_dict(actor_state)
-                state_at_start = reset_trial(env, sensor_cfg, seeds[condition != 'nominal'])
+                state_at_start = reset_trial(env, sensor_cfg, seeds[condition != 'nominal'], parent_clock == candidate_clock)
                 if initial_state is None:
                     initial_state = state_at_start
                 else:
@@ -242,8 +252,10 @@ def evaluate_estimator(args):
                 data = {k: [] for k in ('histories', 'estimate', 'target', 'commands', 'velocity', 'angular',
                     'position', 'heading', 'base_clearance', 'rpy', 'actions', 'fallen', 'contacts', 'reset', 'reset_frames',
                     'wheel_speed', 'leg_target', 'wheel_target', 'valid')}
+                if source == 'truth' and parent_clock != candidate_clock:
+                    del data['estimate']  # These histories belong to a different encoder-clock contract.
                 active = torch.ones(n, dtype=torch.bool, device=env.device)
-                with torch.inference_mode():
+                with torch.no_grad():
                     for tick in range(round(duration/env.dt)):
                         t = tick * env.dt
                         if tick % 5 == 0:  # Navigation publishes at 10 Hz, policy at 50 Hz.
@@ -255,8 +267,9 @@ def evaluate_estimator(args):
                         data['target'].append(obs['velocity_target'].clone())
                         data['reset'].append((env.sensor_history.age <= 1).clone())
                         data['reset_frames'].append(env.sensor_history.initial_frame.clone())
-                        _, estimate = runner.alg.velocity_input(obs['estimator_history'])
-                        data['estimate'].append(estimate.clone())
+                        if 'estimate' in data:
+                            _, estimate = runner.alg.velocity_input(obs['estimator_history'])
+                            data['estimate'].append(estimate.clone())
                         data['commands'].append(env.commands.clone())
                         if source == 'truth' and cfg.config_version >= 6:
                             obs = obs.clone(recurse=False)
@@ -287,7 +300,8 @@ def evaluate_estimator(args):
                     row['velocity_source'] = source
                 # Keep temporal arrays for analysis; flat history alone is a portable export input.
                 histories = arrays.pop('histories')
-                np.savez_compressed(out / f'{name}.npz', histories=histories.reshape(-1, *histories.shape[2:]), **arrays)
+                np.savez_compressed(out / f'{name}.npz', histories=histories.reshape(-1, *histories.shape[2:]),
+                                    clock_mode=mode, posture_gate_rad=thresholds or [], **arrays)
                 print(f"Completed {name}: {len(histories)} ticks x {n} held-out episodes", flush=True)
             report['comparisons'][condition] = compare(list(report['results'][f'{condition}_truth'].values()),
                                                        list(report['results'][f'{condition}_estimated'].values()))

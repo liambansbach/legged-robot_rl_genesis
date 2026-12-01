@@ -22,6 +22,41 @@ def registered_config():
 
 class PhaseTests(unittest.TestCase):
 
+    def test_measured_clock_completion_rearm_timeout_and_portable_parity(self):
+        import numpy as np
+        from robot_gym.envs.go2w.phase import posture_clock_state, clock_observation
+        from robot_gym.utils.deployment_history import posture_phase_features
+        guidance = dict(registered_config()[0].phase_guidance, posture_gate_rad=[.045, .075])
+        cmd = torch.zeros(3, 3)
+        cmd[1, 0] = .4
+        state = torch.zeros(3, 3)
+        for tick in range(140):
+            phase = torch.full((3,), (tick % 40) / 40.)
+            error = torch.zeros(3, 4)
+            # First swing finishes after its hip clears. The last row stays
+            # offset for >2 cycles, then clears and can request another step.
+            error[0, 0] = .06 if tick < 10 else 0.
+            error[1, 2] = .15
+            error[2, 1] = 0. if 97 <= tick < 120 else .12
+            actual = posture_clock_state(phase, cmd, error, state, guidance, .02)
+            clock = clock_observation(phase, cmd, 'command_or_posture', actual[:, 0])
+            portable, next_state = posture_phase_features(phase.numpy(), cmd.numpy(), error.numpy(),
+                                                          state.numpy(), guidance, .02)
+            np.testing.assert_allclose(portable, clock.numpy(), atol=2e-6)
+            np.testing.assert_allclose(next_state, actual.numpy(), atol=2e-6)
+            mirror = posture_clock_state((phase + .5) % 1., cmd, -error.flip((1,)), state, guidance, .02)
+            torch.testing.assert_close(actual, mirror)
+            self.assertEqual(float(actual[1, 0]), 0.)  # A genuine forward command.
+            if tick in (0, 10, 19):
+                self.assertAlmostEqual(float(actual[0, 0]), .5, places=5)
+            if tick >= 20:
+                self.assertEqual(float(actual[0, 0]), 0.)
+            if tick in (0, 79, 120):
+                self.assertEqual(float(actual[2, 0]), 1.)
+            if 80 <= tick < 120:
+                self.assertEqual(float(actual[2, 0]), 0.)
+            state = actual
+
     def test_exact_kernel_zero_symmetry_monotonic_bounded_and_large_errors(self):
         from robot_gym.envs.go2w.phase import broad_precision_tracking, huber
         e = torch.tensor([0., 1e-9, .003, .005, .01, .03, .06, .1, .5, 1., 2.], dtype=torch.float64)
@@ -89,6 +124,9 @@ class PhaseTests(unittest.TestCase):
         env.cfg = cfg
         env.num_envs, env.device, env.dt = 2, "cpu", .02
         env.phase = torch.tensor([.2, .7])
+        env.gait_state = torch.zeros(2, 3)
+        env.next_gait_state = torch.zeros_like(env.gait_state)
+        env.hip_obs_columns = [12, 15, 18, 21]
         env.phase_offsets = torch.tensor([0., .5, .5, 0.])
         env.commands = torch.tensor([[0., .3, 0.], [0., -.3, 0.]])
         env.base_lin_vel = env.base_ang_vel = env.projected_gravity = torch.zeros(2, 3)

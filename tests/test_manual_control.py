@@ -173,7 +173,8 @@ class ManualControlTests(unittest.TestCase):
                     from robot_gym.envs.go2w.phase import clock_observation
                     torch.testing.assert_close(e.phase, torch.full((3,), .17))
                     torch.testing.assert_close(obs["policy"][:, -2:],
-                                               clock_observation(e.phase, command, cfg.phase_observation_mode))
+                                               clock_observation(e.phase, command, cfg.phase_observation_mode,
+                                                                 e._step_demand()))
                 seen.append(command.clone())
                 return torch.zeros_like(e.actions)
             def step(action):

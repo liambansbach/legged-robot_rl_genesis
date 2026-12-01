@@ -20,6 +20,22 @@ def arguments(task, run, *extra):
 
 
 class ReplayTests(unittest.TestCase):
+    def test_contact_cone_is_opt_in_for_new_go2w_runs(self):
+        from robot_gym.envs.base.legged_robot import LeggedRobot
+        directory = Path(__file__).resolve().parents[1] / "ressources/pretrained/go2w/go2w_locomotion/checkpoint"
+        released, _, _ = task_registry.resolve_replay(arguments("go2w", directory, "--checkpoint", "2197"))
+        for cfg in [released, *(task_registry.get_cfgs(task)[0] for task in ("dodo", "go2", "go2w"))]:
+            env = object.__new__(LeggedRobot)
+            env.cfg, env.headless = cfg, True
+            with patch("robot_gym.envs.base.legged_robot.Scene") as scene:
+                env._create_genesis_scene()
+            options = scene.call_args.kwargs["rigid_options"]
+            current = cfg.asset.name == "go2w" and cfg.config_version >= 8
+            self.assertEqual(options.friction_cone.name, "elliptic" if current else "pyramidal")
+            self.assertEqual(options.impratio, 100. if current else None)
+            self.assertEqual((options.contact_resolution.name, options.constraint_timeconst, options.noslip_iterations),
+                             ("convex", .01, 0))
+
     def test_play_terrain_is_independent_of_benchmark_terrain(self):
         from robot_gym.scripts.play import configure_play
         args = arguments("go2w", "unused")

@@ -40,6 +40,9 @@ def sampler_fixture(n):
     env.command_sampling_tier = torch.zeros_like(env.command_steps_left)
     env.diagnostic_command_families = torch.zeros_like(env.command_steps_left)
     env.command_ranges = class_to_dict(cfg.commands.ranges)
+    env.hip_obs_columns = [12, 15, 18, 21]
+    env.gait_state = torch.zeros(n, 3)
+    env.next_gait_state = torch.zeros_like(env.gait_state)
     env.all_env_ids = torch.arange(n)
     env.base_pos = torch.zeros(n, 3)
     env.base_quat = torch.tensor([[1., 0, 0, 0]]).repeat(n, 1)
@@ -120,14 +123,15 @@ class CurrentConfig(unittest.TestCase):
         saved = dict(env_cfg=class_to_dict(cfg), train_cfg=class_to_dict(train))
         old = saved['env_cfg']
         old['config_version'] = 4
+        old['phase_observation_mode'] = 'command_demand'
+        del old['phase_guidance']['posture_gate_rad']
+        del old['sim']['impratio']
+        old['sim']['friction_cone'] = 'pyramidal'
         old['rewards'].pop('scrub_speed_scale_m_s')
-        old['rewards']['phase_objective'].pop('correction_clearance_m')
-        old['rewards']['phase_objective'].pop('unload_share')
         old['env']['num_privileged_obs'] = 65
         old.pop('physics_state_version')
         old['noise'].pop('velocity_input_error')
         old['noise']['noise_scales'].update(lin_vel=.05, ang_vel=.08, gravity=.02)
-        old['rewards']['recovery'].pop('moving_catch_cost')
         for field in ('wavelength_range_m', 'relief_rms_m', 'spawn_jitter_fraction'):
             old['terrain'].pop(field, None)
         old['init_state'].update(joint_position_noise=0., joint_velocity_noise=0.)

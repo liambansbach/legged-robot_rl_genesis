@@ -1,4 +1,4 @@
-"""Portable NumPy history and command-demand clock; no Genesis/RSL-RL imports.
+"""Portable NumPy history and policy-rate clocks; no Genesis/RSL-RL imports.
 
 Copy alongside an exported policy. Feed scaled features in contract order at each
 genuine policy boundary. Sensors are already acquired/delayed upstream; this class
@@ -35,14 +35,43 @@ class PolicyHistory:
         return self.values
 
 
-def phase_features(phase, commands, axes, thresholds):
-    """Smooth max-demand clock; axes and start/full thresholds come from the task."""
+def _command_demand(commands, axes, thresholds):
     limits = np.asarray(thresholds)
     demands = np.clip((abs(commands[:, axes]) - limits[:, 0]) / (limits[:, 1] - limits[:, 0]), 0, 1)
     demand = demands.max(axis=-1)
-    demand = demand**2 * (3 - 2*demand)
+    return demand**2 * (3 - 2*demand)
+
+
+def phase_features(phase, commands, axes, thresholds):
+    """Command-only clock for published Go2-W actors."""
     angle = 2*np.pi*phase
-    return np.stack((np.sin(angle), np.cos(angle)), axis=-1) * demand[:, None]
+    return np.stack((np.sin(angle), np.cos(angle)), axis=-1) * _command_demand(commands, axes, thresholds)[:, None]
+
+
+def posture_phase_features(phase, commands, hip_error, previous, guidance, policy_dt):
+    """Schema 8. Return two clock slots and next [amplitude, used ticks, quiet ticks].
+
+    hip_error is the four received encoder positions minus their references in rad.
+    Start each trajectory with zeros in previous. Commit next only after issuing
+    the action; refreshing a command at the same boundary reuses previous.
+    """
+    low, high = guidance['posture_gate_rad']
+    error = np.max(np.abs(hip_error), axis=1)
+    ramp = np.clip((error - low) / (high - low), 0, 1)
+    stand = (commands == 0).all(axis=1)
+    limit = round(2 * guidance['period_s'] / policy_dt)
+    rearm = int(np.ceil(.5 * guidance['period_s'] / policy_dt))
+    quiet = np.minimum(previous[:, 2] + 1, rearm) * (error <= low) * stand
+    elapsed = previous[:, 1]
+    correction = ramp**2 * (3 - 2*ramp) * (elapsed < limit)
+    half_phase = (phase + guidance['offsets']['FL_foot'] + 1e-6) % .5
+    swing = half_phase > guidance['stance_fraction'] - .5 + 2e-6
+    motion = _command_demand(commands, [1, 2], [[.01, .05], [.10, .25]])
+    amplitude = np.maximum(motion, stand * np.maximum(correction, previous[:, 0] * swing))
+    elapsed = np.minimum(elapsed + ((elapsed > 0) | (ramp > 0)), limit) * stand * (quiet < rearm)
+    angle = 2*np.pi*phase
+    clock = np.stack((np.sin(angle), np.cos(angle)), axis=-1) * amplitude[:, None]
+    return clock, np.stack((amplitude, elapsed, quiet), axis=1)
 
 
 def check_package(directory, torchscript=True, samples_file='parity_samples.npz'):

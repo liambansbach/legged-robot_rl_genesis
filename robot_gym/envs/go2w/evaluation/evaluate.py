@@ -382,6 +382,8 @@ def evaluate(args):
     from robot_gym.utils.velocity_estimator import inference_policy, selected_velocity_source
     if args.steps < 2:
         raise ValueError("--steps must be at least 2")
+    if args.screen_physics != "saved" and args.eval_mode != "recovery_screen":
+        raise ValueError("--screen_physics current requires --eval_mode recovery_screen")
     cfg, train_cfg, checkpoint = task_registry.resolve_replay(args)
     velocity_source = selected_velocity_source(cfg, args.velocity_source)
     actors = None

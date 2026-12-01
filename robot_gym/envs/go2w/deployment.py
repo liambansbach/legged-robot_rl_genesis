@@ -1,7 +1,7 @@
 """Go2-W deployment contract for inference and export."""
 
 def transfer_contract(env):
-    from robot_gym.utils.diagnostics import sha256
+    from robot_gym.utils.diagnostics import contact_solver_settings, sha256
     return {
         "task": "go2w",
         "asset": {"file": env.urdf_reader.robot_file_name,
@@ -23,6 +23,7 @@ def transfer_contract(env):
         "physics_substeps": env.cfg.sim.substeps, "decimation": env.cfg.control.decimation,
         "integrator": env.sim.rigid_solver._integrator.name,
         "solver": {"constraint_solver": str(env.sim.rigid_solver._options.constraint_solver),
-                   "iterations": env.cfg.sim.iterations, "ls_iterations": env.cfg.sim.ls_iterations},
+                   "iterations": env.cfg.sim.iterations, "ls_iterations": env.cfg.sim.ls_iterations,
+                   **contact_solver_settings(env.sim.rigid_solver)},
         "assumptions": "Development armature preset/range and zero passive terms, not identified hardware; mass uncertainty scales base inertia proportionally; COM shift is separate uncertainty",
     }

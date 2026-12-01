@@ -24,6 +24,39 @@ COMMANDS = [
 
 
 class FixedCommandTests(unittest.TestCase):
+    def test_posture_clock_uses_received_encoders_and_pads_only_reset_history(self):
+        from robot_gym.utils.velocity_estimator import SensorHistory, default_config
+        e = self.make_env("go2w")
+        e.num_actions = e.actions.shape[1]
+        e.set_fixed_command((0., 0., 0.))
+        e.sensor_history = SensorHistory(e.num_envs, e.velocity_estimator_spec(),
+                                         dict(default_config(), sensor_delay_steps=1), e.device)
+        hip = e.joint_names.index('RL_hip_joint')
+        e.dof_pos[0, hip] = .09
+        e.compute_observations()
+        history = e.sensor_history.history
+        torch.testing.assert_close(history[0, :, -1], torch.ones(5))
+        torch.testing.assert_close(history[1:, :, -1], torch.zeros(2, 5))
+        with torch.inference_mode():
+            e._post_physics_step_callback()
+        e.common_step_counter += 1
+        e.dof_pos[0, hip] = 0.
+        e.compute_observations()
+        self.assertAlmostEqual(e.obs_buf[0, e.hip_obs_columns[2]].item(), e.obs_scales.dof_pos * .09)
+        self.assertEqual(e.privileged_obs_buf[0, e.hip_obs_columns[2]].item(), 0.)
+        self.assertAlmostEqual(e.obs_buf[0, -2:].norm().item(), 1.)
+        before, state = history.clone(), e.next_gait_state.clone()
+        e.compute_observations()
+        torch.testing.assert_close(history, before)
+        torch.testing.assert_close(e.next_gait_state, state)
+        e.reset_idx(torch.tensor([1]))
+        e.commands.zero_()
+        e.dof_pos[1, hip] = .08
+        e.compute_observations()
+        torch.testing.assert_close(history[[0, 2]], before[[0, 2]])
+        torch.testing.assert_close(history[1, :, -2:], e.obs_buf[1, -2:].expand(5, -1))
+        self.assertEqual(e.obs_buf[1, -1].item(), 1.)
+
     def test_export_is_opt_in(self):
         with patch.object(sys, "argv", ["play", "--task", "go2w"]):
             args = get_args()
@@ -103,6 +136,10 @@ class FixedCommandTests(unittest.TestCase):
             e._recovery_critic_features = Mock(return_value=torch.zeros(3, len(CRITIC_RECOVERY_FIELDS)))
             e.straight_reference = StraightMotionReference(e.num_envs, e.device, e.cfg.straight_motion)
             e.phase = torch.zeros(3)
+            e.gait_state = torch.zeros(3, 3)
+            e.next_gait_state = torch.zeros_like(e.gait_state)
+            e.hip_obs_columns = [12 + i for i, j in enumerate(e.leg_action_indices)
+                                 if e.joint_names[j].endswith('_hip_joint')]
             e.phase_offsets = torch.tensor([0., .5, .5, 0.])
             e.wheel_clearance = torch.zeros(3, 4)
             e.wheel_normal_force = torch.zeros(3, 4)

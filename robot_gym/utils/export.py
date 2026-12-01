@@ -55,9 +55,25 @@ def validate_onnx(model, filename, histories):
 
 
 def export_policy(runner, env, path, onnx=False, parity_histories=None):
+    from robot_gym.utils.velocity_estimator import enabled, deployment_policy
     path = Path(path)
     if path.exists() and any(path.iterdir()):
         raise ValueError(f"Refusing to overwrite export: {path}; choose --export_dir")
+    task_metadata = env.export_metadata()
+    tagged_clock = {}
+    if onnx and enabled(env.cfg):
+        import numpy as np
+        if parity_histories is None:
+            raise ValueError("Combined ONNX export requires --parity_histories from the estimator screen")
+        with np.load(parity_histories, allow_pickle=False) as recording:
+            phase = task_metadata.get('phase', {})
+            mode = phase.get('observation_mode')
+            if mode and ('clock_mode' in recording or mode == 'command_or_posture'):
+                if (str(recording.get('clock_mode', '')) != mode or not np.array_equal(
+                        np.asarray(recording.get('posture_gate_rad', []), dtype=np.float32),
+                        np.asarray(phase.get('posture_gate_rad', []), dtype=np.float32))):
+                    raise ValueError("Parity histories must use the exported policy's clock mode and hip thresholds")
+                tagged_clock = dict(clock_mode=mode, posture_gate_rad=phase.get('posture_gate_rad', []))
     path.mkdir(parents=True, exist_ok=True)
     actor = runner.alg.get_policy().as_jit().cpu().eval()
     policy = BoundedPolicy(
@@ -99,14 +115,14 @@ def export_policy(runner, env, path, onnx=False, parity_histories=None):
             "dof_vel": env.obs_scales.dof_vel,
         },
     }
-    task_metadata = env.export_metadata()
     contract.update(task_metadata)
     source_path = getattr(runner, 'source_config_path', None)
     if source_path is not None:
         source_config = Path(source_path)
         contract['source_config_sha256'] = hashlib.sha256(source_config.read_bytes()).hexdigest()
         shutil.copyfile(source_config, path / 'training_config.yaml')
-    from robot_gym.utils.velocity_estimator import enabled, deployment_policy
+    if enabled(env.cfg) or task_metadata.get('phase', {}).get('observation_mode') == 'command_or_posture':
+        shutil.copyfile(Path(__file__).with_name('deployment_history.py'), path / 'deployment_history.py')
     if enabled(env.cfg):
         from robot_gym.utils.helpers import class_to_dict
         import numpy as np
@@ -129,7 +145,6 @@ def export_policy(runner, env, path, onnx=False, parity_histories=None):
                 slots[spec["feature_indices"][i]] = f"{field['name']}[{i - field['start']}]"
         if "observation_order" not in task_metadata:
             contract["observation_order"] = slots
-        shutil.copyfile(Path(__file__).with_name('deployment_history.py'), path / 'deployment_history.py')
         torch.jit.script(combined).save(str(path / "estimated_policy.pt"))
         contract['combined_torchscript_sha256'] = hashlib.sha256((path / 'estimated_policy.pt').read_bytes()).hexdigest()
         code_files = sorted((Path(__file__).parents[1]).rglob('*.py'))
@@ -165,8 +180,6 @@ def export_policy(runner, env, path, onnx=False, parity_histories=None):
                         actor_indices=spec['velocity_indices'], scale=spec['velocity_scale'])
         (path / 'runtime_config.json').write_text(json.dumps(class_to_dict(env.cfg), indent=2), encoding='utf-8')
         if onnx:
-            if parity_histories is None:
-                raise ValueError("Combined ONNX export requires --parity_histories from the estimator screen")
             recorded = np.load(parity_histories, allow_pickle=False)
             history = recorded['histories']
             screen = Path(parity_histories).with_name('metrics.json')
@@ -191,7 +204,7 @@ def export_policy(runner, env, path, onnx=False, parity_histories=None):
             np.savez_compressed(path / 'parity_samples.npz', histories=history, reset=recorded['reset'],
                                 reset_frames=recorded['reset_frames'],
                                 expected_actions=np.concatenate(expected[0]),
-                                expected_velocity=np.concatenate(expected[1]))
+                                expected_velocity=np.concatenate(expected[1]), **tagged_clock)
             torch.onnx.export(combined, (torch.from_numpy(history[:1]).float(),), str(path / 'policy.onnx'),
                 input_names=['history'], output_names=['clipped_actions', 'velocity_m_s'],
                 dynamic_axes={'history': {0: 'batch'}, 'clipped_actions': {0: 'batch'}, 'velocity_m_s': {0: 'batch'}},

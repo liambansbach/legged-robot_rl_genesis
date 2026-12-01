@@ -120,6 +120,9 @@ class ReferenceTracking(unittest.TestCase):
 
     def test_corridor_only_steps_and_zero_wheel_term_is_separate(self):
         env=self.fixture()
+        from robot_gym.envs.go2w.phase import demand
+        env.next_gait_state = torch.zeros(6, 3)
+        env.next_gait_state[:, 0] = demand(env.commands)
         env.wheel_thigh_dx=torch.ones(6,4)*.2
         env.dx_reference=torch.tensor(env.cfg.rewards.phase_objective['wheel_thigh_dx_reference_m'])
         env.desired_swing=torch.zeros(6,4)
@@ -147,7 +150,8 @@ class ReferenceTracking(unittest.TestCase):
         env.ground_normal = torch.tensor([[0., 0., 1.]]).repeat(6, 1)
         env.ground_normal[3] = torch.tensor([0., .06976, .99756])  # Four degrees.
         env.base_ang_vel.zero_()
-        env.base_ang_vel[1, 0] = .86
+        env.base_ang_vel[1, 0] = 1.21
+        env.base_ang_vel[5, 0] = .90  # Common motion below the new catch threshold.
         env.projected_gravity = torch.tensor([[.07, 0., -.9975]]).repeat(6, 1)
         env.projected_gravity[2, 0] = .20
         for name in ('hip_error_ticks', 'hip_settle_ticks', 'catch_settle_ticks', 'recovery_ticks', 'relief_ticks'):
@@ -173,7 +177,7 @@ class ReferenceTracking(unittest.TestCase):
         self.assertEqual(float(env.recovery_relief[0]), 0.)
         env.recovery_ticks[0] = round(3. / env.dt)
         env.command_steps_left[0] = 1
-        env.base_ang_vel[0, 0] = 1.
+        env.base_ang_vel[0, 0] = 1.25
         env._update_recovery()
         self.assertTrue(env.balance_catch[0])
         self.assertEqual(float(env.recovery_relief[0]), 1.)
@@ -186,7 +190,7 @@ class ReferenceTracking(unittest.TestCase):
         self.assertGreaterEqual(env.command_steps_left[0].item(), round(1. / env.dt))
         env.commands[0, 1] = .25
         for _ in range(8):
-            env.base_ang_vel[0, 0] = 1.
+            env.base_ang_vel[0, 0] = 1.25
             env._update_recovery()
             self.assertTrue(env.balance_catch[0])  # Spontaneous moving catches always trigger.
             env.base_ang_vel[0, 0] = 0.
@@ -200,8 +204,10 @@ class ReferenceTracking(unittest.TestCase):
         self.assertEqual(env.relief_ticks[0], 0)
         self.assertTrue(((env._recovery_critic_features() >= 0) & (env._recovery_critic_features() <= 1)).all())
 
-    def test_unphased_rewards_preserve_actual_hip_incentive_and_holding_torque(self):
+    def test_schema7_unphased_rewards_and_holding_torque(self):
         env = self.fixture()
+        env.cfg.config_version = 7
+        env.cfg.rewards.phase_objective.update(correction_clearance_m=.04, unload_share=.15)
         env.commands.zero_()
         env.recovering = torch.tensor([False, True, True, True, True, True])
         env.balance_catch = torch.zeros_like(env.recovering)
@@ -275,13 +281,16 @@ class ReferenceTracking(unittest.TestCase):
 
         # A schema-6 resume still uses the saved, command-gated squared speed.
         env.cfg.config_version = 6
+        env.cfg.phase_observation_mode = 'command_demand'
         env.cfg.rewards.recovery['posture_scrub_fraction'] = .35
         env.loaded_wheels[:, :2] = True
         torch.testing.assert_close(env._reward_lateral_wheel_scrub(),
             .04**2 * torch.tensor([0., .5*.35, 0., 0., .5, 0.]))
 
-    def test_persistent_stand_correction_selects_one_unloaded_offset_wheel(self):
+    def test_schema7_phase_free_correction_survives_resume(self):
         env = self.fixture()
+        env.cfg.config_version = 7
+        env.cfg.rewards.phase_objective.update(correction_clearance_m=.04, unload_share=.15)
         env.commands.zero_()
         env.posture_correction = env.recovering = torch.ones(6, dtype=torch.bool)
         env.balance_catch = torch.zeros_like(env.recovering)
@@ -334,6 +343,7 @@ class ReferenceTracking(unittest.TestCase):
         env.posture_correction = torch.zeros_like(env.recovering)
         env.stand_hip_error = torch.zeros(6, 4)
         env.recovery_relief = env.recovering.float()
+        env._step_demand = lambda: torch.ones(6)
         scales = env.cfg.rewards.scales
         for phase in torch.arange(80) / 80.:
             env.desired_swing, env.desired_clearance = targets(phase.expand(6), env.commands,
@@ -347,6 +357,24 @@ class ReferenceTracking(unittest.TestCase):
         # At tracking velocity the absolute return still favors continuing to a steady state.
         tracking = sum(getattr(scales, 'tracking_' + axis) for axis in ('x', 'y', 'yaw'))
         self.assertGreater(float((tracking + rate[1]) * env.dt), scales.termination * (1.-.995))
+
+    def test_correcting_one_of_two_offset_hips_reduces_the_stand_cost(self):
+        env = self.fixture()
+        env.commands.zero_()
+        env.leg_action_indices = [i for i in range(16) if i % 4 != 3]
+        env.hip_indices = [0, 4, 8, 12]
+        env.default_dof_pos = torch.zeros(1, 16)
+        env.dof_pos = torch.zeros(6, 16)
+        env.dof_pos[0, [8, 12]] = .10
+        env.dof_pos[1, 12] = .10
+        env.stand_hip_error = env.dof_pos[:, env.hip_indices].abs()
+        env.reference_pose_scales = torch.tensor([.08, .12, .12] * 4)
+        env.recovering = env.balance_catch = torch.zeros(6, dtype=torch.bool)
+        env.recovery_relief = torch.zeros(6)
+        env._step_demand = lambda: torch.ones(6)
+        cost = env._reward_reference_pose()
+        self.assertGreater((cost[0] - cost[1]).item(), .35)
+        self.assertGreater(cost[1], cost[2])
 
     def test_fresh_fixed_complete_and_rejects_loading(self):
         cfg,train,args=self.resolve()

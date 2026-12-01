@@ -43,6 +43,14 @@ def write_json(path, value):
     )
 
 
+def contact_solver_settings(solver):
+    """Resolved Genesis contact options, read after scene construction."""
+    opts = solver._options
+    return dict(friction_cone=opts.friction_cone.name, impratio=opts.impratio,
+                contact_resolution=opts.contact_resolution.name, noslip_iterations=opts.noslip_iterations,
+                constraint_timeconst_s=solver._sol_default_timeconst)
+
+
 def config_differences(saved, current, prefix=""):
     saved, current = json_safe(saved), json_safe(current)
     if isinstance(saved, dict) and isinstance(current, dict):

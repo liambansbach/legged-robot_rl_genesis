@@ -1,6 +1,7 @@
 """Short, matched Sim2Real screen for released and new Go2-W actors."""
 
 import copy
+import hashlib
 
 import numpy as np
 import torch
@@ -41,12 +42,17 @@ HIP_OFFSET_RAD = .06
 def configure_screen(cfg, args):
     if args.num_envs not in (None, len(CASES)):
         raise ValueError(f'The recovery screen runs {len(CASES)} parallel cases')
+    if args.screen_physics == 'current':
+        cfg.sim.friction_cone = GO2WCfg.sim.friction_cone
+        cfg.sim.impratio = GO2WCfg.sim.impratio
+        cfg.sim.contact_resolution = GO2WCfg.sim.contact_resolution
     if cfg.config_version < 4:
         # Explicit test fixture for 002. Keep its saved inference configuration.
         current = GO2WCfg()
         cfg.init_state.stand_reset = current.init_state.stand_reset
-        # The original standalone 002 screen used these flat-ground posture gates.
+        # Preserve the original standalone 002 screen's posture and catch diagnostics.
         cfg.rewards.recovery = dict(current.rewards.recovery, hip_enter_rad=.10, hip_exit_rad=.06,
+                                    rate_enter_rad_s=.85, rate_exit_rad_s=.35,
                                     moving_catch_cost=2., posture_scrub_fraction=.35)
         cfg.terrain = current.terrain
     cfg.terrain.mode = 'mild'
@@ -131,12 +137,18 @@ def corrective_landings(steps, data, hip_error, initial_hip_error, dt):
     return dict(count=len(confirmed), assessed=assessed, incomplete_followups=incomplete, events=confirmed)
 
 
-def stand_outcome(velocity, rates, rpy, hip_error, recovering, limits, dt, censored):
-    """Settled means speed, hip error and balance remain quiet through the final 250 ms."""
-    quiet = ((np.linalg.norm(velocity[:, :2], axis=1) <= .02) & (abs(rates[:, 2]) <= .03)
-             & (np.linalg.norm(rates[:, :2], axis=1) <= limits['rate_exit_rad_s'])
-             & (np.cos(rpy[:, 0]) * np.cos(rpy[:, 1]) >= np.cos(limits['tilt_exit_rad']))
-             & (abs(hip_error).max(axis=1) <= limits['hip_exit_rad']) & ~recovering)
+def outside_stand_limits(rates, rpy, hip_error, normal_z):
+    """Fixed physical posture/balance test, independent of the training recovery latch."""
+    slope = np.arccos(np.clip(normal_z, -1., 1.))
+    hip_limit = HIP_OFFSET_RAD + np.minimum(.5 * slope, .045)
+    return ((np.linalg.norm(rates[:, :2], axis=1) > .35)
+            | (np.cos(rpy[:, 0]) * np.cos(rpy[:, 1]) < np.cos(.13))
+            | (abs(hip_error).max(axis=1) > hip_limit))
+
+
+def stand_outcome(velocity, yaw_rate, outside, dt, censored):
+    """Require the final 250 ms to stay continuously inside all physical limits."""
+    quiet = (np.linalg.norm(velocity[:, :2], axis=1) <= .02) & (abs(yaw_rate) <= .03) & ~outside
     last_outside = np.flatnonzero(~quiet)
     first = int(last_outside[-1] + 1) if len(last_outside) else 0
     dwell = (len(quiet) - first) * dt
@@ -157,7 +169,7 @@ def case_metrics(data, env, i, start):
     hip, wheels = env.hip_indices, env.wheel_action_indices
     reference = env.default_dof_pos[0, hip].cpu().numpy()
     hip_error = d['dof_pos'][:, hip] - reference
-    settle_error = d.get('stand_hip_error', hip_error)
+    outside = outside_stand_limits(d['base_ang_vel'], d['rpy'], hip_error, d['ground_normal_z'])
     initial_hip_error = start['q'][i, hip] - reference
     result['initial_hip_error_rad'] = initial_hip_error.tolist()
     result['initial_base_xyz_m'] = start['pos'][i].tolist()
@@ -198,9 +210,14 @@ def case_metrics(data, env, i, start):
             offset_load = (load > 8) & (abs(actual_error) > HIP_OFFSET_RAD)
             offset_scrub = d['wheel_contact_lateral_speed'][use][offset_load]
             stats['offset_hip_loaded_scrub_rms_m_s'] = float(np.sqrt(np.mean(offset_scrub**2))) if len(offset_scrub) else None
-            stats.update(stand_paths(pos, velocity, rates[:, 2], recover, env.dt))
-            stats.update(stand_outcome(velocity, rates, d['rpy'][use], settle_error[use], recover,
-                                       env.cfg.rewards.recovery, env.dt, stats['censored']))
+            stats.update(stand_paths(pos, velocity, rates[:, 2], outside[use], env.dt))
+            stats.update(stand_outcome(velocity, rates[:, 2], outside[use], env.dt, stats['censored']))
+            prior = hip_error[sample[0] - 1] if sample[0] else initial_hip_error
+            gain = -np.diff(abs(np.vstack((prior, actual_error))), axis=0)
+            # Attribute signed joint recovery to the wheel load seen at the end of each tick.
+            stats['hip_error_reduction_by_load_rad'] = {
+                band: (gain * mask).sum(axis=0).tolist() for band, mask in (
+                    ('loaded', load > 8), ('unloaded', load < 6), ('transition', (load >= 6) & (load <= 8)))}
             final = slice(-round(1/env.dt), None)
             roll, pitch = d['rpy'][use][final, :2].T
             tilt = np.arccos(np.clip(np.cos(roll) * np.cos(pitch), -1., 1.))
@@ -209,6 +226,8 @@ def case_metrics(data, env, i, start):
             stats['final_base_tilt_rms_deg'] = float(np.rad2deg(np.sqrt(np.mean(tilt**2))))
             stats['final_hip_mirror_rms_rad'] = float(np.sqrt(np.mean(mirror_error**2)))
             stats['final_wheel_speed_rms_rad_s'] = float(np.sqrt(np.mean(d['dof_vel'][use][final, wheels]**2)))
+            stats['final_clock_amplitude_mean'] = float(d['clock_amplitude'][use][final].mean())
+            stats['final_drift_path_m'] = float(np.linalg.norm(np.diff(pos[:, :2], axis=0)[final], axis=1).sum())
         # Assign by observed unloading onset, even if recontact occurs in the next segment.
         started = [e for e in events if d['phase'][e['first']] == phase]
         steps = [e for e in started if e['step']]
@@ -232,7 +251,7 @@ def case_metrics(data, env, i, start):
                      median_unloaded_s=float(np.median([e['unloaded_s'] for e in steps])) if steps else None,
                      max_recontact_n=max((e['recontact_n'] for e in steps), default=None),
                      unloaded_wheel_fraction=float((load < 6).mean()))
-        if name == 'command' and d['desired_swing'][use].any():
+        if d['desired_swing'][use].any():
             misses = 0
             window_apices = []
             for j, side in enumerate(SIDES):
@@ -263,8 +282,8 @@ def case_metrics(data, env, i, start):
     result['stand_outcome'] = dict(from_event=origin, observed_s=len(window)*env.dt,
                                    censored=result['failed'], settled_at_end=None)
     if len(window):
-        result['stand_outcome'].update(stand_outcome(d['base_lin_vel'][window], d['base_ang_vel'][window],
-            d['rpy'][window], settle_error[window], d['recovering'][window].astype(bool), env.cfg.rewards.recovery, env.dt,
+        result['stand_outcome'].update(stand_outcome(d['base_lin_vel'][window], d['base_ang_vel'][window, 2],
+            outside[window], env.dt,
             result['failed']))
     return result
 
@@ -282,6 +301,7 @@ def rollout(env, policy, schedule, phase_start):
                 env.set_commands(command)
                 env.compute_observations()
                 observation = env.get_observations()
+                amplitude = observation['policy'][:, -2:].norm(dim=1)
                 raw = policy(observation)
                 estimate_error = None
                 if getattr(env, 'velocity_source', None) == 'estimated':
@@ -295,9 +315,10 @@ def rollout(env, policy, schedule, phase_start):
                         "posture_correction", "balance_catch", "recovering", "base_clearance", "desired_swing",
                         "wheel_contact_lateral_speed", "fallen", "nonfoot_contact_count")
                 values = {key: state[key] for key in keys}
-                for key in ("catch_outside_disturbance", "stand_hip_error"):
-                    if key in state:
-                        values[key] = state[key]
+                values['clock_amplitude'] = amplitude
+                values['ground_normal_z'] = env.ground_normal[:, 2]
+                if 'catch_outside_disturbance' in state:
+                    values['catch_outside_disturbance'] = state['catch_outside_disturbance']
                 if estimate_error is not None:
                     values["estimator_error_m_s"] = estimate_error
                 finite = torch.stack([torch.isfinite(v).reshape(env.num_envs, -1).all(1) for v in values.values()]).all(0) & finite_policy
@@ -344,7 +365,7 @@ def evaluate_recovery(env, runner, args, out, *, actors=None):
             env.push_steps_left[push] = round(.16 / env.cfg.sim.dt)
 
     sources = [args.velocity_source] if args.velocity_source else (['truth', 'estimated'] if enabled(env.cfg) else ['truth'])
-    report = dict(cases=CASES, seed=args.seed if args.seed is not None else env.cfg.seed,
+    report = dict(metric_schema_version=2, cases=CASES, seed=args.seed if args.seed is not None else env.cfg.seed,
                   push_duration_s=.16, push_force_y_n_and_height_m=PUSHES,
                   seconds=[x[0] for x in schedule], hip_order=SIDES, hip_offset_threshold_rad=HIP_OFFSET_RAD,
                   step_definition="Wheel unloads below 6 N for at least 40 ms, clears 8 mm and reloads above 8 N. "
@@ -358,17 +379,29 @@ def evaluate_recovery(env, runner, args, out, *, actors=None):
                       "Error must stay at least 0.015 rad below both values from recontact through the next 0.20 s "
                       "at uninterrupted zero command. Assessed excludes interrupted or truncated follow-up. "
                       "Base path sums horizontal travel from the pre-unload sample through recontact.",
-                  settle_definition="Uninterrupted final 250 ms within the saved hip/tilt/rate exit limits, planar speed "
-                                    "at most 0.02 m/s, yaw rate at most 0.03 rad/s and both recovery flags clear. "
-                                    "From schema 7 only the hip error beyond the local slope allowance counts for settling. "
-                                    "Reported joint errors and step reductions always use the physical reference.",
+                  settle_definition="Final 250 ms continuously at planar speed <= 0.02 m/s, absolute yaw rate <= 0.03 rad/s, "
+                                    "roll/pitch rate norm <= 0.35 rad/s, tilt from vertical <= 0.13 rad and max actual "
+                                    "hip error <= 0.06 rad plus half the local slope angle (allowance capped at 0.045 rad). "
+                                    "Recovery path includes travel outside the physical hip/tilt/rate bounds. "
+                                    "Training recovery flags are reported separately. Final drift is the last second of "
+                                    "horizontal travel including recovery, independent of the training flags.",
                   results={})
     first = None
     trials = [(source, source) for source in sources]
+    saved_clock = env.cfg.phase_observation_mode
+    saved_guidance = env.cfg.phase_guidance
+    same_clock = True
     if actors:
         report['paired_fixture'] = dict(actors=actors, environment_from='truth', manifest='manifest.json')
         trials.append(('comparison_truth', 'truth'))
+        same_clock = all(actors['truth'][key] == actors['comparison_truth'][key]
+                         for key in ('phase_observation_mode', 'posture_gate_rad'))
     for label, source in trials:
+        if actors:
+            actor = actors[label]
+            env.cfg.phase_observation_mode = actor['phase_observation_mode']
+            if actor['posture_gate_rad'] is not None:
+                env.cfg.phase_guidance = dict(saved_guidance, posture_gate_rad=actor['posture_gate_rad'])
         set_seed(report['seed'])
         env.set_fixed_command((0., 0., 0.))
         pair = names.index('post_stand'), names.index('post_stand_friction_1.3')
@@ -376,15 +409,23 @@ def evaluate_recovery(env, runner, args, out, *, actors=None):
         env.reset()
         env.reset_pairs = []
         initial = [env.dof_pos, env.dof_vel, env.base_pos, env.base_quat, env.base_lin_vel, env.base_ang_vel,
-                   env.get_observations()['policy']]
+                   env.phase[:, None]]
+        frames = [env.get_observations()['policy']]
         if enabled(env.cfg):
-            initial.append(env.sensor_history.history)
+            frames.append(env.sensor_history.history)
+        # All kinematics and nonclock actor inputs must match, even for different actor contracts.
+        initial += [frame[..., :-2] for frame in frames]
         initial = torch.cat([v.flatten(1) for v in initial], dim=1)
+        clocks = torch.cat([v[..., -2:].flatten(1) for v in frames], dim=1)
         torch.testing.assert_close(initial[pair[0]], initial[pair[1]], rtol=0, atol=0)
+        torch.testing.assert_close(clocks[pair[0]], clocks[pair[1]], rtol=0, atol=0)
         if first is None:
-            first = initial
+            first = initial, clocks
+            report['initial_nonclock_state_sha256'] = hashlib.sha256(initial.cpu().numpy().tobytes()).hexdigest()
         else:
-            torch.testing.assert_close(initial, first, rtol=0, atol=0)
+            torch.testing.assert_close(initial, first[0], rtol=0, atol=0)
+            if same_clock:
+                torch.testing.assert_close(clocks, first[1], rtol=0, atol=0)
         ratios = tensor(friction).float()[:, None].expand(-1, 4)
         env.robot.set_friction_ratio(ratios, env.foot_link_indices_local)
         actual = loaded_properties(env)['effective_friction']
@@ -398,6 +439,8 @@ def evaluate_recovery(env, runner, args, out, *, actors=None):
             policy.load_state_dict(saved['actor_state_dict'], strict=True)
         data = rollout(env, policy, schedule, phase_start=apply_push)
         report['results'][label] = {name: case_metrics(data, env, i, start) for i, name in enumerate(names)}
+    env.cfg.phase_observation_mode = saved_clock
+    env.cfg.phase_guidance = saved_guidance
     write_json(out / 'metrics.json', report)
     print(f"Recorded {len(CASES)} recovery cases for {', '.join(report['results'])} in {out / 'metrics.json'}", flush=True)
     return report

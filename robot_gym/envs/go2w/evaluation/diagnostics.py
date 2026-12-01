@@ -9,7 +9,7 @@ import torch
 
 from robot_gym.utils.diagnostics import (
     wheel_cylinders, summed_normal_force,
-    cylinder_clearance, heading_wxyz,
+    contact_solver_settings, cylinder_clearance, heading_wxyz,
 )
 
 
@@ -90,6 +90,7 @@ def loaded_properties(env):
     wheel = torch.stack([g.get_friction() for g in geoms])
     ground = env.ground_floor_entity.geoms[0].get_friction()
     result = {
+        "contact_solver": contact_solver_settings(env.sim.rigid_solver),
         "mass": robot.get_links_mass().clone(),
         "com_local": robot.get_links_COM().clone(),
         "inertia_local": robot.get_links_inertia().clone(),

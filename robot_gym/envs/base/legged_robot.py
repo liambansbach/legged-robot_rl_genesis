@@ -112,6 +112,7 @@ class LeggedRobot(BaseTask):
                 iterations=self.cfg.sim.iterations,
                 ls_iterations=self.cfg.sim.ls_iterations,
                 friction_cone=getattr(gs.friction_cone, self.cfg.sim.friction_cone),
+                impratio=getattr(self.cfg.sim, "impratio", None),
                 contact_resolution=getattr(gs.contact_resolution, self.cfg.sim.contact_resolution),
                 constraint_timeconst=self.cfg.sim.constraint_timeconst,
                 enable_multi_contact=self.cfg.sim.enable_multi_contact,
