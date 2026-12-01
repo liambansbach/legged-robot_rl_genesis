@@ -553,7 +553,16 @@ class Go2WEnv(LeggedRobot):
     def _update_recovery(self):
         c = self.cfg.rewards.recovery
         stand = self._stand_mask().bool()
-        hip_error = (self.dof_pos[:, self.hip_indices] - self.default_dof_pos[:, self.hip_indices]).abs().amax(1)
+        error = (self.dof_pos[:, self.hip_indices] - self.default_dof_pos[:, self.hip_indices]).abs()
+        if self.cfg.config_version >= 7:
+            # A level body can need unequal leg angles on a slope. Use the collision
+            # surface for reward tolerance only; body gravity still drives balance.
+            normal = self.ground_normal
+            slope = torch.atan2(normal[:, :2].norm(dim=1), normal[:, 2])
+            allowance = (.5 * slope).clamp_max(c['hip_exit_rad'])
+            error = (error - allowance[:, None]).clamp_min(0.)
+            self.stand_hip_error = error
+        hip_error = error.amax(1)
         self.hip_error_ticks = (self.hip_error_ticks + 1) * (stand & (hip_error > c['hip_enter_rad']))
         self.hip_settle_ticks = (self.hip_settle_ticks + 1) * (hip_error < c['hip_exit_rad'])
         settle = math.ceil(c['settle_s'] / self.dt)
@@ -603,6 +612,8 @@ class Go2WEnv(LeggedRobot):
         if hasattr(self, 'recovering'):
             for name in ('reset_kind', 'posture_correction', 'balance_catch', 'recovering', 'catch_outside_disturbance'):
                 state[name] = getattr(self, name).clone()
+            if self.cfg.config_version >= 7:
+                state['stand_hip_error'] = self.stand_hip_error.clone()
         if hasattr(self, 'push_event_duration_steps'):
             for name in ('push_event_tier', 'push_event_duration_steps', 'push_event_impulse_ns'):
                 state[name] = getattr(self, name).clone()
@@ -1025,9 +1036,19 @@ class Go2WEnv(LeggedRobot):
         return self._tracking_axis(2)
 
     def _reward_phase_clearance(self):
-        from .phase import clearance_error
-        return self._phased_cost(clearance_error(self.wheel_clearance, self.desired_clearance,
-                               self.cfg.rewards.phase_objective["clearance_scale_m"]))
+        from .phase import clearance_error, corrective_clearance_error
+        c = self.cfg.rewards.phase_objective
+        scale = c["clearance_scale_m"]
+        cost = self._phased_cost(clearance_error(self.wheel_clearance, self.desired_clearance, scale))
+        if self.cfg.config_version >= 7:
+            limits = self.cfg.rewards.recovery
+            band = limits['hip_enter_rad'] - limits['hip_exit_rad']
+            urgency = ((self.stand_hip_error - limits['hip_exit_rad']) / band).clamp(0., 1.)
+            correction = corrective_clearance_error(self.wheel_clearance, self.wheel_normal_force,
+                urgency * c['correction_clearance_m'], scale, self.cfg.rewards.contact_force_threshold,
+                self.nominal_support_load, c['unload_share'], 1. - self.balance_catch * self.recovery_relief)
+            cost = torch.where(self.posture_correction, correction, cost)
+        return cost
 
     def _reward_phase_support(self):
         from .phase import support_error
@@ -1057,10 +1078,14 @@ class Go2WEnv(LeggedRobot):
             from .phase import huber
             hip = self.hip_indices
             scale = self.cfg.rewards.reference_pose['scales_rad']['hip']
-            worst = (self.dof_pos[:, hip] - self.default_dof_pos[:, hip]).abs().amax(1)
+            if self.cfg.config_version >= 7:
+                hip_cost = huber(self.stand_hip_error.amax(1) / scale)
+            else:
+                worst = (self.dof_pos[:, hip] - self.default_dof_pos[:, hip]).abs().amax(1)
+                hip_cost = .5 * huber(worst / scale)
             cost = torch.lerp(cost, cost * self.cfg.rewards.recovery['free_joint_fraction'], self.recovery_relief)
             # Keep worst-hip error expensive throughout a stand and charge time spent recovering.
-            cost = cost + .5 * self._stand_mask() * huber(worst / scale) + .25 * self.recovering
+            cost = cost + self._stand_mask() * hip_cost + .25 * self.recovering
             if 'moving_catch_cost' in self.cfg.rewards.recovery:
                 cost += self.cfg.rewards.recovery['moving_catch_cost'] * self.balance_catch * self._step_demand()
         return cost
@@ -1081,6 +1106,11 @@ class Go2WEnv(LeggedRobot):
 
     def _reward_lateral_wheel_scrub(self):
         speed = getattr(self, 'wheel_contact_lateral_speed', self.wheel_center_lateral_speed)
+        if self.cfg.config_version >= 7:
+            # Integrated over policy time, this charges lateral sliding distance.
+            # Slow dragging costs as much per metre as fast dragging.
+            contact = (self.wheel_normal_force / self.cfg.rewards.contact_force_threshold).clamp(0., 1.)
+            return (contact * speed.abs()).mean(dim=1) / self.cfg.rewards.scrub_speed_scale_m_s
         weight = self._step_demand()
         if hasattr(self, 'posture_correction') and 'posture_scrub_fraction' in self.cfg.rewards.recovery:
             correction = self.posture_correction * self.cfg.rewards.recovery['posture_scrub_fraction']

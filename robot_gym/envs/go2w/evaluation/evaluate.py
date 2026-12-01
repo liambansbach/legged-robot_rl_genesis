@@ -384,6 +384,16 @@ def evaluate(args):
         raise ValueError("--steps must be at least 2")
     cfg, train_cfg, checkpoint = task_registry.resolve_replay(args)
     velocity_source = selected_velocity_source(cfg, args.velocity_source)
+    actors = None
+    if args.comparison_checkpoint:
+        if args.eval_mode != "recovery_screen" or args.velocity_source != "truth":
+            raise ValueError("A paired recovery screen requires --eval_mode recovery_screen --velocity_source truth")
+        from ..go2w_config import stage_parent
+        actors = {}
+        for label, path in (("truth", checkpoint), ("comparison_truth", args.comparison_checkpoint)):
+            actor = stage_parent(path)
+            actor.pop("state")  # Training-only initialization description.
+            actors[label] = actor
     out = Path(args.output)
     if out.exists() and any(out.iterdir()):
         raise ValueError(f"Refusing to overwrite evaluation evidence: {out}")
@@ -440,7 +450,7 @@ def evaluate(args):
     if args.eval_mode == "recovery_screen":
         from .recovery import evaluate_recovery
         try:
-            evaluate_recovery(env, runner, args, out)
+            evaluate_recovery(env, runner, args, out, actors=actors)
         finally:
             gs.destroy()
         return

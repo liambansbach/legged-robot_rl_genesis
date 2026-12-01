@@ -90,7 +90,7 @@ class GO2WCfg(BaseConfig):
         self.rewards.phase_objective["wheel_thigh_dx_reference_m"] = list(dx)
         self.commands.sampling["wheel_half_track_m"] = (centers[0][1] - centers[1][1]) / 2
 
-    config_version = 6
+    config_version = 7
     physics_state_version = 2
     seed = 1
     training_resume = None
@@ -253,12 +253,15 @@ class GO2WCfg(BaseConfig):
             'beta': [0.25, 0.25, 0.25],
         }
         contact_force_threshold = 8.0
+        scrub_speed_scale_m_s = .08
         discrete_reward_names = ['termination']
         only_positive_rewards = False
         phase_objective = {
             'height_tolerance_m': 0.015,
             'height_scale_m': 0.05,
-            'clearance_scale_m': 0.04,
+            'clearance_scale_m': 0.035,
+            'correction_clearance_m': 0.04,
+            'unload_share': 0.15,  # Fraction of corrective progress available before lift-off.
             'corridor_stance_m': 0.04,
             'corridor_swing_m': 0.09,
             'corridor_scale_m': 0.05,
@@ -270,12 +273,12 @@ class GO2WCfg(BaseConfig):
             'stepping_fraction': 0.05,
         }
         recovery = {
-            'hip_enter_rad': .10, 'hip_exit_rad': .06, 'hip_persistence_s': .20,
+            'hip_enter_rad': .075, 'hip_exit_rad': .045, 'hip_persistence_s': .20,
             'tilt_enter_rad': .18, 'tilt_exit_rad': .13,
             'rate_enter_rad_s': .85, 'rate_exit_rad_s': .35, 'settle_s': .20,
             'free_joint_fraction': .10, 'wheel_rate_fraction': .05,
-            'posture_scrub_fraction': .35, 'relief_period_s': .8,
-            'moving_catch_cost': 2.,  # Pose-cost units at full commanded step demand.
+            'relief_period_s': .8,
+            'moving_catch_cost': 3.,  # Covers skipping a nominal loaded swing at peak demand.
             'hip_load_threshold_nm': 10.,  # Descriptive load-duration threshold.
         }
         class scales:
@@ -311,7 +314,7 @@ class GO2WCfg(BaseConfig):
     phase_guidance = {
         'period_s': 0.8,
         'stance_fraction': 0.65,
-        'apex_m': 0.05,
+        'apex_m': 0.06,
         'offsets': {'FL_foot': 0.0, 'FR_foot': 0.5, 'RL_foot': 0.5, 'RR_foot': 0.0},
         'randomize_reset': False,
     }
@@ -441,6 +444,9 @@ def restore_saved_config(saved):
         "env_cfg.physics_state_version", "env_cfg.noise.velocity_input_error",
         "env_cfg.rewards.recovery.moving_catch_cost", "env_cfg.terrain.wavelength_range_m",
         "env_cfg.terrain.relief_rms_m", "env_cfg.terrain.spawn_jitter_fraction",
+    }, 7: {
+        "env_cfg.rewards.scrub_speed_scale_m_s", "env_cfg.rewards.phase_objective.correction_clearance_m",
+        "env_cfg.rewards.phase_objective.unload_share",
     }}
     excluded = {field: version for version, fields in introduced.items() if env["config_version"] < version
                 for field in fields}
@@ -484,7 +490,7 @@ def restore_saved_config(saved):
 
 
 def critic_width(version):
-    if version not in (2, 3, 4, 5, 6):
+    if version not in (2, 3, 4, 5, 6, 7):
         raise ValueError("Go2-W training schema changed: use the checkpoint's historical source checkout; old rewards/critic inputs will not be replaced by current defaults")
     additional = len(CRITIC_RECOVERY_FIELDS) if version >= 6 else 0
     return 58 + len(CRITIC_REFERENCE_FIELDS) + additional
@@ -497,7 +503,18 @@ def validate_schema(saved):
     if (dims.get("num_observations"), dims.get("num_actions"), dims.get("num_privileged_obs")) != (58, 16, width):
         raise ValueError(f"Go2-W schema {version} requires 58 actor inputs, 16 actions and num_privileged_obs={width}")
     if version >= 6 and (saved.get("physics_state_version") != 2 or not saved["noise"].get("quiet_trace")):
-        raise ValueError("Go2-W schema 6 requires physics_state_version=2 and a quiet trace for proprioception")
+        raise ValueError(f"Go2-W schema {version} requires physics_state_version=2 and a quiet trace for proprioception")
+    if version in (5, 6) and 'posture_scrub_fraction' not in saved['rewards']['recovery']:
+        raise ValueError("Missing saved Go2-W posture_scrub_fraction")
+    if version >= 7:
+        rewards = saved['rewards']
+        c = rewards['recovery']
+        phase = rewards['phase_objective']
+        if not (0 < c['hip_exit_rad'] < c['hip_enter_rad']
+                and 0 < phase.get('correction_clearance_m', 0) <= saved['phase_guidance']['apex_m']
+                and 0 <= phase.get('unload_share', -1) < 1
+                and 0 < rewards.get('scrub_speed_scale_m_s', 0) < float('inf')):
+            raise ValueError("Invalid Go2-W posture thresholds, corrective lift, unload_share or scrub speed scale")
     kernel = saved.get('rewards', {}).get('common_tracking', {}).get('precision_kernel')
     if (version == 2 and kernel not in (None, 'gaussian')
             or version >= 3 and kernel != 'absolute_exponential'):

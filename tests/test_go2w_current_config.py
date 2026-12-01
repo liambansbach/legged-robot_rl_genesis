@@ -120,6 +120,9 @@ class CurrentConfig(unittest.TestCase):
         saved = dict(env_cfg=class_to_dict(cfg), train_cfg=class_to_dict(train))
         old = saved['env_cfg']
         old['config_version'] = 4
+        old['rewards'].pop('scrub_speed_scale_m_s')
+        old['rewards']['phase_objective'].pop('correction_clearance_m')
+        old['rewards']['phase_objective'].pop('unload_share')
         old['env']['num_privileged_obs'] = 65
         old.pop('physics_state_version')
         old['noise'].pop('velocity_input_error')
@@ -131,8 +134,7 @@ class CurrentConfig(unittest.TestCase):
         old['domain_rand']['friction_range'] = [.6, 1.2]
         old['terrain'].pop('patch_size_m', None)
         old['terrain']['terrain_kwargs']['sloped_terrain'] = {'slope': .06}
-        for field in ('relief_period_s', 'posture_scrub_fraction'):
-            del old['rewards']['recovery'][field]
+        del old['rewards']['recovery']['relief_period_s']
         restored, _ = restore_saved_config(saved)
         self.assertEqual(class_to_dict(restored), old)
         old['rewards']['recovery']['relief_period_s'] = .8

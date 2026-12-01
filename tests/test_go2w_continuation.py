@@ -70,12 +70,16 @@ class TrainingInitialization(unittest.TestCase):
         self.assertFalse(hasattr(replay.init_state, 'stand_reset'))
         self.assertFalse(hasattr(replay.noise, 'quiet_trace'))
         self.assertEqual(replay.phase_guidance['apex_m'], .04)
+        from robot_gym.envs.go2w.evaluation.recovery import configure_screen
+        configure_screen(replay, self.args())
+        self.assertEqual(replay.rewards.recovery['hip_enter_rad'], .10)
+        self.assertEqual(replay.rewards.recovery['hip_exit_rad'], .06)
         with patch.object(sys, 'argv', ['train', '--task', 'go2w', '--init_stage_from', str(parent)]):
             args = get_args()
         cfg, train = task_registry.get_cfgs('go2w')
         cfg, train = update_cfg_from_args(cfg, train, args)
         validate_training(args, cfg, train)
-        self.assertEqual(cfg.config_version, 6)
+        self.assertEqual(cfg.config_version, 7)
         self.assertIsNone(cfg.velocity_estimator)
         self.assertEqual(train.runner.checkpoint_load_cfg, dict(actor=True, critic=False, optimizer=False, iteration=False))
         self.assertEqual((train.runner.resume, train.algorithm.schedule, train.algorithm.learning_rate),
@@ -99,6 +103,23 @@ class TrainingInitialization(unittest.TestCase):
         replay, _, _ = task_registry.resolve_replay(self.args())
         self.assertFalse(hasattr(replay, 'physics_state_version'))
         self.assertEqual(class_to_dict(replay.rewards), saved['env_cfg']['rewards'])
+
+    def test_schema6_resume_preserves_the_indoor_truth_objective(self):
+        old = self.saved['env_cfg']
+        old['config_version'] = 6
+        old['phase_guidance']['apex_m'] = .05
+        rewards = old['rewards']
+        del rewards['scrub_speed_scale_m_s']
+        del rewards['phase_objective']['correction_clearance_m']
+        del rewards['phase_objective']['unload_share']
+        rewards['phase_objective']['clearance_scale_m'] = .04
+        rewards['recovery'].update(hip_enter_rad=.10, hip_exit_rad=.06, posture_scrub_fraction=.35,
+                                   moving_catch_cost=2.)
+        self.config.write_text(yaml.safe_dump(self.saved))
+        cfg, _, _ = self.resolve()
+        self.assertEqual(class_to_dict(cfg.rewards), rewards)
+        self.assertEqual(cfg.phase_guidance, old['phase_guidance'])
+        self.assertEqual(cfg.env.num_privileged_obs, 74)
 
     def test_stage_rejects_reordered_parent_joints(self):
         self.saved['env_cfg']['asset']['joint_names'].reverse()

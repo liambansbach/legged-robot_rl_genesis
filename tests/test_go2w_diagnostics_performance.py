@@ -32,6 +32,8 @@ class DiagnosticsReductionsTest(unittest.TestCase):
         torch.manual_seed(12)
         d = self.make_diagnostics()
         raw, commands = torch.randn(37), torch.randn(37, 3)
+        commands[:8] = 0.
+        d.env.wheel_contact_lateral_speed = torch.randn(37, 4)
         before = {k: v.clone() for k, v in vars(d.env).items() if torch.is_tensor(v)}
         rng = torch.get_rng_state().clone()
         d.reward(raw, commands)
@@ -53,12 +55,10 @@ class DiagnosticsReductionsTest(unittest.TestCase):
             expected.append(torch.cat((mask.sum().reshape(1), samples.sum(0),
                                        samples.square().sum(0))) * 2)
         torch.testing.assert_close(d.posture, torch.stack(expected))
-        gate = step_demand(commands)
-        moving = valid & (gate > 0)
-        speed2 = d.env.wheel_center_lateral_speed.square() * d.env.loaded_wheels
+        moving = valid & (step_demand(commands) > 0)
+        speed2 = d.env.wheel_contact_lateral_speed[moving].square() * d.env.loaded_wheels[moving]
         expected_scrub = torch.stack((moving.sum(), (moving & (raw < 0)).sum(),
-                                     (speed2.mean(1) * moving).sum(),
-                                     (speed2.mean(1) * gate * moving * (raw < 0)).sum())) * 2
+                                     speed2.sum() / 4)) * 2
         torch.testing.assert_close(d.scrubbing, expected_scrub)
         self.assertTrue(torch.equal(torch.get_rng_state(), rng))
         for key, value in before.items():

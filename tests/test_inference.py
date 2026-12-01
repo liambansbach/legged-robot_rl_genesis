@@ -111,6 +111,18 @@ class InferenceTests(unittest.TestCase):
         data['wheel_normal_force'][:] = 30.
         data['wheel_normal_force'][8:11, 0, 0] = 0.
         data['wheel_clearance'][8:11, 0, 0] = .009
+        data['dof_pos'][7:11, 0, 0] = .14
+        data['dof_pos'][11, 0, 0] = .04
+        data['rpy'][:, 0, 0] = np.deg2rad(4)
+        data['rpy'][:, 0, 2] = np.pi/2
+        data['wheel_contact_lateral_speed'][7, 0, 0] = .06
+        data['wheel_contact_lateral_speed'][8:11, 0, 0] = 1.   # Unloaded wheel.
+        data['dof_pos'][:10, 0, 4] = -.10
+        data['wheel_contact_lateral_speed'][:10, 0, 1] = .02
+        data['commands'][12:20, 0, 1] = .25
+        data['desired_swing'][13:16, 0, :2] = 1.
+        data['wheel_normal_force'][14, 0, 1] = 0.             # Brief lift, no completed step.
+        data['wheel_clearance'][14, 0, 1] = .04
         data['posture_correction'][8:11] = data['recovering'][8:11] = 1
         data['wheel_normal_force'][-4:-1, 0, 1] = 0.
         data['wheel_clearance'][-4:-1, 0, 1] = .009
@@ -122,11 +134,34 @@ class InferenceTests(unittest.TestCase):
         result = case_metrics(data, env, 0, dict(q=np.zeros((1, 16)), pos=np.zeros((1, 3))))
         self.assertEqual(result['takeover']['completed_zero_command_steps'], 1)
         self.assertEqual(result['takeover']['posture_correction_steps'], 1)
+        self.assertEqual(result['takeover']['zero_steps_with_hip_offset'], 1)
+        self.assertAlmostEqual(result['takeover']['median_step_hip_error_reduction_rad'], .10)
+        self.assertAlmostEqual(result['takeover']['offset_hip_loaded_scrub_rms_m_s'],
+                               np.sqrt((.06**2 + 10 * .02**2) / 11))
+        self.assertAlmostEqual(result['takeover']['final_base_tilt_rms_deg'], 4.)
+        self.assertAlmostEqual(result['takeover']['final_hip_mirror_rms_rad'],
+                               np.sqrt((7 * .10**2 + 3 * .04**2) / 20))
         self.assertEqual(result['command']['completed_steps'], 0)
+        self.assertEqual(result['command']['missed_swing_windows'], 2)
+        self.assertEqual(result['command']['swing_windows'], 2)
+        self.assertAlmostEqual(result['command']['median_swing_window_apex_m'], .02)
         self.assertEqual(result['release']['censored_unloads'], 1)
         self.assertEqual(result['release']['completed_steps'], 0)
         self.assertTrue(result['stand_outcome']['censored'])
         self.assertFalse(result['stand_outcome']['settled_at_end'])
+
+        data['commands'][11, 0, 1] = .25  # Command changed exactly at recontact.
+        result = case_metrics(data, env, 0, dict(q=np.zeros((1, 16)), pos=np.zeros((1, 3))))
+        self.assertEqual(result['takeover']['completed_steps'], 1)
+        self.assertEqual(result['takeover']['completed_zero_command_steps'], 0)
+        self.assertIsNone(result['takeover']['median_step_hip_error_reduction_rad'])
+
+        data['failure'][-1] = data['fallen'][-1] = 0
+        data['dof_pos'][20:, 0, 0] = .08
+        data['stand_hip_error'] = np.full((n, 1, 4), .04)
+        result = case_metrics(data, env, 0, dict(q=np.zeros((1, 16)), pos=np.zeros((1, 3))))
+        self.assertTrue(result['stand_outcome']['settled_at_end'])
+        self.assertAlmostEqual(result['release']['final_hip_error_rad'][0], .08)
 
     def test_lateral_windows_displacement_clearance_and_contact_transitions(self):
         data = np.zeros((150, 2, 19))

@@ -70,6 +70,25 @@ def clearance_error(actual, desired, length_scale):
     return huber((actual - desired) / length_scale).mean(dim=1)
 
 
+def corrective_clearance_error(height, load, target, length_scale, contact_threshold, nominal_load,
+                               unload_share, stance_weight):
+    """Cost of the best single-wheel correction, independent of the gait clock.
+
+    Shifting weight off the selected wheel earns partial progress before lift-off.
+    Full progress requires unloaded clearance. Other wheels may catch the base.
+    """
+    unloaded = (1 - load / contact_threshold).clamp(0., 1.)
+    lift = torch.minimum(height.clamp_min(0.), target) * unloaded
+    needed = target.amax(dim=1, keepdim=True)
+    planted = huber(height / length_scale)
+    other_feet = planted.sum(dim=1, keepdim=True) - planted
+    stance = other_feet + huber((height - lift) / length_scale)
+    weight_shift = (1 - load / nominal_load).clamp(0., 1.)
+    progress = lift + unload_share * weight_shift * (target - lift)
+    shortfall = huber((needed - progress) / length_scale)
+    return (stance_weight[:, None] * stance + shortfall).amin(dim=1) / height.shape[1]
+
+
 def support_error(loads, desired_swing, nominal_load):
     normalized = loads.clamp_min(0) / nominal_load
     return (desired_swing * normalized.clamp(max=2).square()

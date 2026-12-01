@@ -238,13 +238,10 @@ class TrainingDiagnostics:
         value = torch.cat((mask.sum(0)[:, None], samples.sum(0), samples.square().sum(0)), dim=1)
         self.posture = value if self.posture is None else self.posture + value
         from ..phase import step_demand
-        gate = step_demand(commands)
-        moving = valid & (gate > 0)
+        moving = valid & (step_demand(commands) > 0)
         speed = getattr(self.env, "wheel_contact_lateral_speed", self.env.wheel_center_lateral_speed)
-        speed2 = speed.square() * self.env.loaded_wheels
-        scrub = torch.stack((moving.sum(), (moving & (raw < 0)).sum(),
-                             (speed2.mean(1) * moving).sum(),
-                             (speed2.mean(1) * gate * moving * (raw < 0)).sum()))
+        speed2 = torch.where(moving[:, None] & self.env.loaded_wheels, speed.square(), 0.)
+        scrub = torch.stack((moving.sum(), (moving & (raw < 0)).sum(), speed2.mean(1).sum()))
         self.scrubbing = scrub if self.scrubbing is None else self.scrubbing + scrub
         masks = torch.cat((torch.ones_like(raw[:, None], dtype=torch.bool),
                            (self.command_families == -1)[:, None], families), dim=1)
@@ -404,14 +401,14 @@ class TrainingDiagnostics:
                 }
             row["catch_window_definition"] = "During a push or the following second, or the first second after a nonnominal reset. All catches may trigger recovery."
         if self.scrubbing is not None and self.scrubbing[0] > 0:
-            n, clipped, speed2, clipped_speed2 = self.scrubbing.tolist()
+            n, negative, speed2 = self.scrubbing.tolist()
             contact_speed = hasattr(self.env, "wheel_contact_lateral_speed")
             metric = "loaded_contact_lateral_rms_m_s" if contact_speed else "loaded_center_lateral_rms_m_s"
-            row["lateral_scrubbing"] = {"valid_demand_samples": int(n), "clipped_reward_fraction": clipped/n,
+            row["lateral_scrubbing"] = {"valid_demand_samples": int(n), "negative_nonterminal_reward_fraction": negative/n,
                 metric: (speed2/n)**.5,
-                "weighted_scrub_on_clipped_samples_mean_per_valid_tick": self.env.reward_scales["lateral_wheel_scrub"]*clipped_speed2/n,
                 "definition": ("Load-weighted lateral contact-point speed" if contact_speed
-                               else "Loaded cylinder-center lateral velocity surrogate") + "; all four wheels in the mean"}
+                               else "Loaded cylinder-center lateral velocity surrogate")
+                              + ", RMS across all four wheels during step demand (unloaded wheels count as zero)"}
         if self.command_holds is not None:
             row["command_hold_time_exposure"] = {
                 "range_s": [self.env.cfg.commands.holds["long_hold_s"], self.env.cfg.commands.holds["extended_hold_s"]],

@@ -1,12 +1,14 @@
 """Short, matched Sim2Real screen for released and new Go2-W actors."""
 
+import copy
+
 import numpy as np
 import torch
 
 from robot_gym.utils.diagnostics import write_json
 from robot_gym.utils.helpers import set_seed
 from robot_gym.utils.velocity_estimator import enabled, inference_policy
-from ..go2w_config import GO2WCfg
+from ..go2w_config import GO2WCfg, SIDES
 from ..go2w_env import push_moment
 from .diagnostics import loaded_properties
 from .evaluate import swing_events
@@ -32,6 +34,8 @@ CASES = [
 
 # Lateral Newtons and vertical offset from COM in metres, all held for 0.16 s.
 PUSHES = {'push_com': (45., 0.), 'push_high': (45., .14), 'push_medium_reverse': (-75., .14)}
+# Fixed reporting threshold across checkpoints, independent of the recovery gate.
+HIP_OFFSET_RAD = .06
 
 
 def configure_screen(cfg, args):
@@ -41,7 +45,9 @@ def configure_screen(cfg, args):
         # Explicit test fixture for 002. Keep its saved inference configuration.
         current = GO2WCfg()
         cfg.init_state.stand_reset = current.init_state.stand_reset
-        cfg.rewards.recovery = current.rewards.recovery
+        # The original standalone 002 screen used these flat-ground posture gates.
+        cfg.rewards.recovery = dict(current.rewards.recovery, hip_enter_rad=.10, hip_exit_rad=.06,
+                                    moving_catch_cost=2., posture_scrub_fraction=.35)
         cfg.terrain = current.terrain
     cfg.terrain.mode = 'mild'
     cfg.env.capture_closed_loop = cfg.env.capture_precision = True
@@ -67,7 +73,7 @@ def stand_paths(position, velocity, yaw_rate, recovering, dt):
 def physical_steps(data, dt):
     """Classify measured wheel unload/reload events over the uninterrupted trajectory."""
     events = []
-    for wheel, side in enumerate(('FL', 'FR', 'RL', 'RR')):
+    for wheel, side in enumerate(SIDES):
         load = data['wheel_normal_force'][:, wheel]
         if not len(load):
             continue
@@ -86,7 +92,7 @@ def physical_steps(data, dt):
                                censored=event['left_censored'] or event['right_censored'],
                                apex_m=apex, unloaded_s=dwell,
                                recontact_n=float(load[last]) if event['completed'] else None,
-                               zero_command=not data['commands'][window].any(),
+                               zero_command=not data['commands'][first:last + 1].any(),
                                posture=bool(data['posture_correction'][window].any()),
                                catch=bool(data['balance_catch'][window].any())))
     return events
@@ -117,6 +123,8 @@ def case_metrics(data, env, i, start):
     events = physical_steps(d, env.dt)
     hip, wheels = env.hip_indices, env.wheel_action_indices
     reference = env.default_dof_pos[0, hip].cpu().numpy()
+    hip_error = d['dof_pos'][:, hip] - reference
+    settle_error = d.get('stand_hip_error', hip_error)
     result['initial_hip_error_rad'] = (start['q'][i, hip] - reference).tolist()
     result['initial_base_xyz_m'] = start['pos'][i].tolist()
     for phase, name in enumerate(('takeover', 'command', 'release')):
@@ -131,7 +139,7 @@ def case_metrics(data, env, i, start):
         load = d['wheel_normal_force'][use]
         effort = abs(d['torques'][use][:, hip])
         recover = d['recovering'][use].astype(bool)
-        actual_error = d['dof_pos'][use][:, hip] - reference
+        actual_error = hip_error[use]
         target_offset = d['applied_actions'][use][:, hip] * env.action_scale[0, hip].cpu().numpy()
         scrub = d['wheel_contact_lateral_speed'][use][load > 8]
         stats = dict(censored=bool((failed_phases == phase).any()), duration_s=len(sample)*env.dt,
@@ -153,17 +161,37 @@ def case_metrics(data, env, i, start):
             stats['estimator_bias_m_s'] = err.mean(0).tolist()
             stats['estimator_rmse_m_s'] = np.sqrt((err**2).mean(0)).tolist()
         if not d['commands'][use].any():
+            offset_load = (load > 8) & (abs(actual_error) > HIP_OFFSET_RAD)
+            offset_scrub = d['wheel_contact_lateral_speed'][use][offset_load]
+            stats['offset_hip_loaded_scrub_rms_m_s'] = float(np.sqrt(np.mean(offset_scrub**2))) if len(offset_scrub) else None
             stats.update(stand_paths(pos, velocity, rates[:, 2], recover, env.dt))
-            stats.update(stand_outcome(velocity, rates, d['rpy'][use], actual_error, recover,
+            stats.update(stand_outcome(velocity, rates, d['rpy'][use], settle_error[use], recover,
                                        env.cfg.rewards.recovery, env.dt, stats['censored']))
-            stats['final_wheel_speed_rms_rad_s'] = float(np.sqrt(np.mean(d['dof_vel'][use][-round(1/env.dt):, wheels]**2)))
+            final = slice(-round(1/env.dt), None)
+            roll, pitch = d['rpy'][use][final, :2].T
+            tilt = np.arccos(np.clip(np.cos(roll) * np.cos(pitch), -1., 1.))
+            # Sagittal reflection negates hip angles within each left/right pair.
+            mirror_error = actual_error[final, ::2] + actual_error[final, 1::2]
+            stats['final_base_tilt_rms_deg'] = float(np.rad2deg(np.sqrt(np.mean(tilt**2))))
+            stats['final_hip_mirror_rms_rad'] = float(np.sqrt(np.mean(mirror_error**2)))
+            stats['final_wheel_speed_rms_rad_s'] = float(np.sqrt(np.mean(d['dof_vel'][use][final, wheels]**2)))
         # Assign by observed unloading onset, even if recontact occurs in the next segment.
         started = [e for e in events if d['phase'][e['first']] == phase]
         steps = [e for e in started if e['step']]
+        # Compare the stepping hip just before lift-off and at observed recontact.
+        reductions = []
+        for event in steps:
+            if event['zero_command']:
+                j = SIDES.index(event['wheel'])
+                before = abs(hip_error[event['first'] - 1, j])
+                if before > HIP_OFFSET_RAD:
+                    reductions.append(before - abs(hip_error[event['last'], j]))
         stats.update(completed_steps=len(steps), completed_zero_command_steps=sum(e['zero_command'] for e in steps),
+                     zero_steps_with_hip_offset=len(reductions),
+                     median_step_hip_error_reduction_rad=float(np.median(reductions)) if reductions else None,
                      posture_correction_steps=sum(e['posture'] for e in steps),
                      catching_steps=sum(e['catch'] for e in steps),
-                     steps_by_wheel={s: sum(e['wheel'] == s for e in steps) for s in ('FL', 'FR', 'RL', 'RR')},
+                     steps_by_wheel={s: sum(e['wheel'] == s for e in steps) for s in SIDES},
                      censored_unloads=sum(e['censored'] for e in started),
                      median_apex_m=float(np.median([e['apex_m'] for e in steps])) if steps else None,
                      median_unloaded_s=float(np.median([e['unloaded_s'] for e in steps])) if steps else None,
@@ -171,16 +199,21 @@ def case_metrics(data, env, i, start):
                      unloaded_wheel_fraction=float((load < 6).mean()))
         if name == 'command' and d['desired_swing'][use].any():
             misses = 0
-            for j, side in enumerate(('FL', 'FR', 'RL', 'RR')):
+            window_apices = []
+            for j, side in enumerate(SIDES):
                 desired = d['desired_swing'][use, j] > .01
                 edges = np.diff(desired.astype(int))
                 for first in np.flatnonzero(edges == 1) + 1:
                     ends = np.flatnonzero(edges[first:] == -1)
                     if len(ends):
                         last = first + ends[0]
+                        unloaded = sample[first:last + 1][load[first:last + 1, j] < 6]
+                        window_apices.append(d['wheel_clearance'][unloaded, j].max(initial=0.))
                         misses += int(not any(e['step'] and e['wheel'] == side and e['first'] <= sample[last]
                                               and e['last'] > sample[first] for e in events))
-            stats.update(completed_swings=len(steps), missed_swing_windows=misses)
+            stats.update(completed_swings=len(steps), missed_swing_windows=misses,
+                         swing_windows=len(window_apices),
+                         median_swing_window_apex_m=float(np.median(window_apices)) if window_apices else None)
         result[name] = stats
     case = CASES[i][0]
     disturbed = case in PUSHES
@@ -195,9 +228,8 @@ def case_metrics(data, env, i, start):
     result['stand_outcome'] = dict(from_event=origin, observed_s=len(window)*env.dt,
                                    censored=result['failed'], settled_at_end=None)
     if len(window):
-        error = d['dof_pos'][window][:, hip] - reference
         result['stand_outcome'].update(stand_outcome(d['base_lin_vel'][window], d['base_ang_vel'][window],
-            d['rpy'][window], error, d['recovering'][window].astype(bool), env.cfg.rewards.recovery, env.dt,
+            d['rpy'][window], settle_error[window], d['recovering'][window].astype(bool), env.cfg.rewards.recovery, env.dt,
             result['failed']))
     return result
 
@@ -228,8 +260,9 @@ def rollout(env, policy, schedule, phase_start):
                         "posture_correction", "balance_catch", "recovering", "base_clearance", "desired_swing",
                         "wheel_contact_lateral_speed", "fallen", "nonfoot_contact_count")
                 values = {key: state[key] for key in keys}
-                if "catch_outside_disturbance" in state:
-                    values["catch_outside_disturbance"] = state["catch_outside_disturbance"]
+                for key in ("catch_outside_disturbance", "stand_hip_error"):
+                    if key in state:
+                        values[key] = state[key]
                 if estimate_error is not None:
                     values["estimator_error_m_s"] = estimate_error
                 finite = torch.stack([torch.isfinite(v).reshape(env.num_envs, -1).all(1) for v in values.values()]).all(0) & finite_policy
@@ -255,7 +288,7 @@ def rollout(env, policy, schedule, phase_start):
             for key, (a, b, shape) in layout.items()}
 
 
-def evaluate_recovery(env, runner, args, out):
+def evaluate_recovery(env, runner, args, out, *, actors=None):
     names, kinds, terrain, friction, command = zip(*CASES)
 
     def tensor(value):
@@ -278,14 +311,23 @@ def evaluate_recovery(env, runner, args, out):
     sources = [args.velocity_source] if args.velocity_source else (['truth', 'estimated'] if enabled(env.cfg) else ['truth'])
     report = dict(cases=CASES, seed=args.seed if args.seed is not None else env.cfg.seed,
                   push_duration_s=.16, push_force_y_n_and_height_m=PUSHES,
-                  seconds=[x[0] for x in schedule], hip_order=['FL', 'FR', 'RL', 'RR'],
+                  seconds=[x[0] for x in schedule], hip_order=SIDES, hip_offset_threshold_rad=HIP_OFFSET_RAD,
                   step_definition="Wheel unloads below 6 N for at least 40 ms, clears 8 mm and reloads above 8 N. "
-                                  "Counted by onset across segment boundaries. Posture and catch counts can overlap.",
-                  settle_definition="Uninterrupted final 250 ms within the hip/tilt/rate exit limits, planar speed "
-                                    "at most 0.02 m/s, yaw rate at most 0.03 rad/s and both recovery flags clear.",
+                                  "Counted by onset across segment boundaries. Posture and catch counts can overlap. "
+                                  "Swing-window apex includes missed windows, with zero height for continuously loaded wheels. "
+                                  "Hip error reduction is the decrease in absolute error of the stepping hip from before "
+                                  "unloading through recontact at zero command.",
+                  settle_definition="Uninterrupted final 250 ms within the saved hip/tilt/rate exit limits, planar speed "
+                                    "at most 0.02 m/s, yaw rate at most 0.03 rad/s and both recovery flags clear. "
+                                    "From schema 7 only the hip error beyond the local slope allowance counts for settling. "
+                                    "Reported joint errors and step reductions always use the physical reference.",
                   results={})
     first = None
-    for source in sources:
+    trials = [(source, source) for source in sources]
+    if actors:
+        report['paired_fixture'] = dict(actors=actors, environment_from='truth', manifest='manifest.json')
+        trials.append(('comparison_truth', 'truth'))
+    for label, source in trials:
         set_seed(report['seed'])
         env.set_fixed_command((0., 0., 0.))
         pair = names.index('post_stand'), names.index('post_stand_friction_1.3')
@@ -309,8 +351,12 @@ def evaluate_recovery(env, runner, args, out):
         report['wheel_friction_readback'] = actual[:, 0].tolist()
         start = dict(pos=env.base_pos.cpu().numpy().copy(), q=env.dof_pos.cpu().numpy().copy())
         policy = inference_policy(runner, env, source)
+        if label == 'comparison_truth':
+            policy = copy.deepcopy(policy)
+            saved = torch.load(actors[label]['checkpoint'], map_location=env.device, weights_only=True)
+            policy.load_state_dict(saved['actor_state_dict'], strict=True)
         data = rollout(env, policy, schedule, phase_start=apply_push)
-        report['results'][source] = {name: case_metrics(data, env, i, start) for i, name in enumerate(names)}
+        report['results'][label] = {name: case_metrics(data, env, i, start) for i, name in enumerate(names)}
     write_json(out / 'metrics.json', report)
-    print(f"Recorded {len(CASES)} recovery cases for {', '.join(sources)} in {out / 'metrics.json'}", flush=True)
+    print(f"Recorded {len(CASES)} recovery cases for {', '.join(report['results'])} in {out / 'metrics.json'}", flush=True)
     return report

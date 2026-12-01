@@ -177,7 +177,7 @@ def get_args(*, play=False):
         {"name": "--sensor_hold_steps", "type": int, "help": "Estimator-path coherent sensor acquisition interval"},
         {"name": "--training_seconds", "type": float, "default": 1800, "help": "Estimator training wall-time budget including previous stages (seconds)"},
         {"name": "--estimator_screen", "action": "store_true", "help": "Matched estimator screen through the shared evaluation entry point"},
-        {"name": "--comparison_checkpoint", "help": "Immutable full parent checkpoint for fine-tuned pair screening"},
+        {"name": "--comparison_checkpoint", "help": "Comparison actor checkpoint for estimator screening or a Go2-W truth recovery screen"},
         {"name": "--onnx", "action": "store_true", "help": "Also export ONNX and validate recorded histories with ONNX Runtime"},
         {"name": "--parity_histories", "help": "Screen NPZ containing recorded histories for ONNX parity"},
         {"name": "--export_dir", "help": "Optional fresh export directory; existing exports are never overwritten"},

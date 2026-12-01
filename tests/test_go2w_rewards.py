@@ -142,7 +142,10 @@ class ReferenceTracking(unittest.TestCase):
         env.hip_indices = [0, 4, 8, 12]
         env.dof_pos = torch.zeros(6, 16)
         env.dof_pos[0, 8] = .11
-        env.dof_pos[3, 8] = .09
+        env.dof_pos[3, 8] = .09  # Same stance is within tolerance on the cross-slope.
+        env.dof_pos[4, 8] = .07  # Subthreshold on level ground.
+        env.ground_normal = torch.tensor([[0., 0., 1.]]).repeat(6, 1)
+        env.ground_normal[3] = torch.tensor([0., .06976, .99756])  # Four degrees.
         env.base_ang_vel.zero_()
         env.base_ang_vel[1, 0] = .86
         env.projected_gravity = torch.tensor([[.07, 0., -.9975]]).repeat(6, 1)
@@ -176,7 +179,7 @@ class ReferenceTracking(unittest.TestCase):
         self.assertEqual(float(env.recovery_relief[0]), 1.)
         self.assertEqual(env.command_steps_left[0], 1)
         env.base_ang_vel.zero_()
-        env.dof_pos[0, 8] = .05
+        env.dof_pos[0, 8] = .04
         for _ in range(10):
             env._update_recovery()
         self.assertFalse(env.recovering.any())
@@ -202,6 +205,7 @@ class ReferenceTracking(unittest.TestCase):
         env.commands.zero_()
         env.recovering = torch.tensor([False, True, True, True, True, True])
         env.balance_catch = torch.zeros_like(env.recovering)
+        env.posture_correction = torch.zeros_like(env.recovering)
         env.recovery_relief = env.recovering.float()
         env.hip_indices = [0, 4, 8, 12]
         env.leg_action_indices = [i for i in range(16) if i % 4 != 3]
@@ -210,6 +214,7 @@ class ReferenceTracking(unittest.TestCase):
         env.dof_pos = torch.zeros(6, 16)
         env.dof_pos[2, 0] = .12
         env.dof_pos[3, 1] = .12
+        env.stand_hip_error = env.dof_pos[:, env.hip_indices].abs()
         env.reference_pose_scales = torch.tensor([.08, .12, .12] * 4)
         pose = env._reward_reference_pose()
         self.assertGreater(pose[2] - pose[1], 10 * (pose[3] - pose[1]))
@@ -247,19 +252,72 @@ class ReferenceTracking(unittest.TestCase):
         self.assertGreater(pose[1], pose[0])
         self.assertGreater(pose[2], pose[1])
 
-    def test_loaded_scrub_during_unphased_correction_and_catch(self):
+    def test_loaded_scrub_cost_per_metre_including_zero_command_and_catch(self):
         env = self.fixture()
         env.commands.zero_()
         env.commands[4:, 1] = .25
         env.wheel_center_lateral_speed = torch.zeros(6, 4)
-        env.wheel_contact_lateral_speed = torch.ones(6, 4)
+        env.wheel_contact_lateral_speed = torch.full((6, 4), .08)
         env.loaded_wheels = torch.ones(6, 4, dtype=torch.bool)
         env.loaded_wheels[:, 2:] = False
+        env.wheel_normal_force = env.loaded_wheels.float() * 45.
         env.posture_correction = torch.tensor([False, True, True, False, False, False])
         env.balance_catch = torch.tensor([False, False, True, True, False, True])
         env.recovery_relief = (env.balance_catch | env.posture_correction).float()
-        weight = env.cfg.rewards.recovery['posture_scrub_fraction']
-        torch.testing.assert_close(env._reward_lateral_wheel_scrub(), torch.tensor([0., .5*weight, 0., 0., .5, 0.]))
+        cost = env._reward_lateral_wheel_scrub()
+        torch.testing.assert_close(cost, torch.full((6,), .5))
+        env.wheel_contact_lateral_speed *= .5
+        torch.testing.assert_close(2 * env._reward_lateral_wheel_scrub(), cost)
+        env.wheel_normal_force *= 4 / 45  # Just below the stance threshold still costs lateral travel.
+        torch.testing.assert_close(env._reward_lateral_wheel_scrub(), cost / 4)
+        env.wheel_normal_force.zero_()
+        self.assertFalse(env._reward_lateral_wheel_scrub().any())
+
+        # A schema-6 resume still uses the saved, command-gated squared speed.
+        env.cfg.config_version = 6
+        env.cfg.rewards.recovery['posture_scrub_fraction'] = .35
+        env.loaded_wheels[:, :2] = True
+        torch.testing.assert_close(env._reward_lateral_wheel_scrub(),
+            .04**2 * torch.tensor([0., .5*.35, 0., 0., .5, 0.]))
+
+    def test_persistent_stand_correction_selects_one_unloaded_offset_wheel(self):
+        env = self.fixture()
+        env.commands.zero_()
+        env.posture_correction = env.recovering = torch.ones(6, dtype=torch.bool)
+        env.balance_catch = torch.zeros_like(env.recovering)
+        env.recovery_relief = torch.zeros(6)  # Test even after relief has expired.
+        env.stand_hip_error = torch.zeros(6, 4)
+        env.stand_hip_error[:, 1] = .10
+        env.desired_clearance = torch.zeros(6, 4)
+        env.wheel_clearance = torch.zeros(6, 4)
+        env.wheel_normal_force = torch.full((6, 4), 45.)
+        env.nominal_support_load = 45.
+        for i, feet in enumerate(([], [0], [1], [1], [1], [0, 1])):
+            env.wheel_clearance[i, feet] = .04
+            env.wheel_normal_force[i, feet] = 0.
+        env.wheel_normal_force[3, 1] = 12.  # Geometric lift alone is insufficient.
+        env.wheel_clearance[4, 1] = .08
+        cost = env._reward_phase_clearance()
+        self.assertEqual(float(cost[2]), 0.)
+        self.assertTrue((cost[[0, 1, 3, 4, 5]] > cost[2]).all())
+        self.assertGreater(cost[1], cost[0])  # Lifting the wrong wheel gains nothing.
+        for load in (24., 0.):
+            previous = env._reward_phase_clearance()[0]
+            env.wheel_normal_force[0, 1] = load
+            partial = env._reward_phase_clearance()[0]
+            self.assertGreater(previous, partial)
+            self.assertGreater(partial, cost[2])  # Unloading without lift only earns partial credit.
+        env.wheel_normal_force[0, 1] = 45.
+        env.balance_catch[:] = True
+        env.recovery_relief.fill_(1.)
+        emergency = env._reward_phase_clearance()
+        self.assertEqual(float(emergency[2]), float(emergency[5]))  # A second foot can catch.
+        torch.testing.assert_close(emergency[0], cost[0])
+        env.stand_hip_error.zero_()
+        env.balance_catch.zero_()
+        settled = env._reward_phase_clearance()
+        self.assertEqual(float(settled[0]), 0.)
+        self.assertGreater(settled[2], settled[0])  # Return to support as the hip settles.
 
     def test_self_induced_catch_cannot_profit_from_skipping_an_ordinary_swing(self):
         from robot_gym.envs.go2w.phase import targets
@@ -273,11 +331,13 @@ class ReferenceTracking(unittest.TestCase):
         env.nominal_support_load = 48.
         env.wheel_normal_force = torch.full((6, 4), 48.)
         env.balance_catch = env.recovering = torch.tensor([False, True] * 3)
+        env.posture_correction = torch.zeros_like(env.recovering)
+        env.stand_hip_error = torch.zeros(6, 4)
         env.recovery_relief = env.recovering.float()
         scales = env.cfg.rewards.scales
         for phase in torch.arange(80) / 80.:
             env.desired_swing, env.desired_clearance = targets(phase.expand(6), env.commands,
-                torch.tensor([0., .5, .5, 0.]), .65, .05)
+                torch.tensor([0., .5, .5, 0.]), .65, env.cfg.phase_guidance['apex_m'])
             rate = (env._reward_phase_clearance() * scales.phase_clearance
                     + env._reward_phase_support() * scales.phase_support
                     + env._reward_reference_pose() * scales.reference_pose)
@@ -299,7 +359,7 @@ class ReferenceTracking(unittest.TestCase):
         self.assertEqual((train.algorithm.schedule,train.algorithm.learning_rate,train.algorithm.gamma,train.algorithm.lam),('fixed',1e-4,.995,.95))
         self.assertEqual(train.actor.distribution_cfg['init_std'],.4)
         self.assertTrue(cfg.sim.enable_self_collision)
-        self.assertEqual(cfg.phase_guidance['apex_m'],.05)
+        self.assertEqual(cfg.phase_guidance['apex_m'],.06)
         self.assertEqual(cfg.commands.linear_deadzone,.01)
         for flags in [('--resume',),('--load_run','old'),('--checkpoint','1499')]:
             with self.subTest(flags=flags),self.assertRaises(ValueError):self.resolve(*flags)
