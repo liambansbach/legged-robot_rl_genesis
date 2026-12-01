@@ -137,7 +137,7 @@ class StraightMotionTests(unittest.TestCase):
         env.straight_reference.advance(env.base_pos, env.base_quat, 2.)
         env.phase = torch.zeros(2)
         for name in ('wheel_clearance', 'wheel_normal_force', 'loaded_wheels',
-                     'wheel_center_lateral_speed'):
+                     'wheel_center_lateral_speed', 'swing_priority', 'swing_envelope'):
             setattr(env, name, torch.zeros(2, 4))
         env.robot = Mock()
         env.robot.get_pos.return_value = torch.tensor([[7., 4., .43], [0., .2, .43]])

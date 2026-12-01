@@ -33,6 +33,15 @@ CASES = [
     ('corner', 0, 0, 1., (1.5, .6, 1.5)), ('mirrored_corner', 0, 0, 1., (1.5, -.6, -1.5)),
 ]
 
+# After three seconds of the first command, switch directly to the second for five seconds.
+ROLLING_TRANSITIONS = [
+    ('left_to_forward', 0, (0, .25, 0), (.6, 0, 0)), ('right_to_forward', 0, (0, -.25, 0), (.6, 0, 0)),
+    ('left_to_reverse', 0, (0, .25, 0), (-.3, 0, 0)), ('right_to_reverse', 0, (0, -.25, 0), (-.3, 0, 0)),
+    ('turn_left_to_forward', 0, (0, 0, .8), (.6, 0, 0)), ('turn_right_to_forward', 0, (0, 0, -.8), (.6, 0, 0)),
+    ('straight', 0, (.6, 0, 0), (.6, 0, 0)), ('straight_cross_slope', 4, (.6, 0, 0), (.6, 0, 0)),
+    ('left_to_stop', 0, (0, .25, 0), (0, 0, 0)),
+]
+
 # Lateral Newtons and vertical offset from COM in metres, all held for 0.16 s.
 PUSHES = {'push_com': (45., 0.), 'push_high': (45., .14), 'push_medium_reverse': (-75., .14)}
 # Fixed reporting threshold across checkpoints, independent of the recovery gate.
@@ -40,8 +49,9 @@ HIP_OFFSET_RAD = .06
 
 
 def configure_screen(cfg, args):
-    if args.num_envs not in (None, len(CASES)):
-        raise ValueError(f'The recovery screen runs {len(CASES)} parallel cases')
+    n = len(ROLLING_TRANSITIONS) if getattr(args, 'eval_mode', None) == 'rolling_transitions' else len(CASES)
+    if args.num_envs not in (None, n):
+        raise ValueError(f'This screen runs {n} parallel cases')
     if args.screen_physics == 'current':
         cfg.sim.friction_cone = GO2WCfg.sim.friction_cone
         cfg.sim.impratio = GO2WCfg.sim.impratio
@@ -58,7 +68,7 @@ def configure_screen(cfg, args):
     cfg.terrain.mode = 'mild'
     cfg.env.capture_closed_loop = cfg.env.capture_precision = True
     cfg.env.play_mode = True
-    cfg.env.num_envs = len(CASES)
+    cfg.env.num_envs = n
 
 
 def stand_paths(position, velocity, yaw_rate, recovering, dt):
@@ -104,27 +114,28 @@ def physical_steps(data, dt):
     return events
 
 
-def corrective_landings(steps, data, hip_error, initial_hip_error, dt):
-    """Assess completed swings against the same hip's physical error at stand entry and before lift."""
-    moving = data['commands'].any(axis=1)
+def corrective_landings(steps, data, hip_error, initial_hip_error, dt, *, eligible=None):
+    """Assess same-hip improvement during an uninterrupted command window (default: standing)."""
+    if eligible is None:
+        eligible = ~data['commands'].any(axis=1)
     hold = int(np.ceil(.2 / dt))
     confirmed = []
     assessed = incomplete = 0
     for event in steps:
-        if not event['zero_command']:
-            continue
         first, last = event['first'], event['last']
-        wheel = SIDES.index(event['wheel'])
-        previous_motion = np.flatnonzero(moving[:first])
-        stand = previous_motion[-1] + 1 if len(previous_motion) else 0
-        if not (data['wheel_normal_force'][stand:first, wheel] > 8).any():
+        if not eligible[first:last + 1].all():
             continue
-        entry = hip_error[stand - 1, wheel] if stand else initial_hip_error[wheel]
+        wheel = SIDES.index(event['wheel'])
+        previous = np.flatnonzero(~eligible[:first])
+        entry_index = previous[-1] + 1 if len(previous) else 0
+        if not (data['wheel_normal_force'][entry_index:first, wheel] > 8).any():
+            continue
+        entry = hip_error[entry_index - 1, wheel] if entry_index else initial_hip_error[wheel]
         baseline = min(abs(entry), abs(hip_error[first - 1, wheel]))
         if baseline <= HIP_OFFSET_RAD:
             continue
         end = last + hold
-        if end >= len(moving) or moving[last:end + 1].any():
+        if end >= len(eligible) or not eligible[last:end + 1].all():
             incomplete += 1
             continue
         assessed += 1
@@ -157,7 +168,36 @@ def stand_outcome(velocity, yaw_rate, outside, dt, censored):
                 sustained_settle_after_s=(first + 1) * dt if success else None)
 
 
-def case_metrics(data, env, i, start):
+def rolling_outcome(d, use, hip_error, steps, dt, censored):
+    """Score only the constant command after the switch, in its entry heading frame."""
+    first = np.flatnonzero(use)[0]
+    entry = hip_error[first - 1]
+    last_second = slice(-round(1 / dt), None)
+    active = np.flatnonzero(d['clock_amplitude'][use] > 1e-4)
+    off = (int(active[-1]) + 1) if len(active) else 0
+    yaw = d['rpy'][first - 1:, 2]
+    xy = d['base_pos'][use, :2] - d['base_pos'][first - 1, :2]
+    forward = np.array([np.cos(yaw[0]), np.sin(yaw[0])])
+    achieved = np.column_stack((d['base_lin_vel'][use, :2], d['base_ang_vel'][use, 2]))
+    load = d['wheel_normal_force'][use][last_second]
+    scrub = d['wheel_contact_lateral_speed'][use][last_second][load > 8]
+    hold = int(np.ceil(.2 / dt))
+    count = len(achieved)
+    final_gain = abs(entry) - abs(hip_error[use][-hold:]).max(0) if count >= hold and not censored else None
+    tracking_error = (achieved - d['commands'][use])[last_second]
+    return dict(entry_hip_error_rad=entry.tolist(),
+                sustained_final_hip_gain_rad=final_gain.tolist() if final_gain is not None else None,
+                clock_active_s=len(active)*dt, clock_stays_off_after_s=off*dt if off < count and not censored else None,
+                final_second_clock_peak=float(d['clock_amplitude'][use][last_second].max()),
+                final_second_steps=sum(e['first'] >= first + count - round(1 / dt) for e in steps),
+                final_loaded_scrub_rms_m_s=float(np.sqrt(np.mean(scrub**2))) if len(scrub) else None,
+                final_tracking_rmse_vx_vy_yaw=np.sqrt(np.mean(tracking_error**2, axis=0)).tolist(),
+                longitudinal_travel_m=float(xy[-1] @ forward),
+                max_cross_track_m=float(abs(xy @ np.array([-forward[1], forward[0]])).max()),
+                heading_change_deg=float(np.rad2deg(np.unwrap(yaw)[-1] - yaw[0])))
+
+
+def case_metrics(data, env, i, start, *, rolling=False):
     ok = data['valid'][:, i].astype(bool)
     d = {key: value[ok, i] for key, value in data.items()}
     result = dict(valid_steps=len(d['phase']), failed=bool(d['failure'].any()), fallen=bool(d['fallen'].any()),
@@ -173,7 +213,7 @@ def case_metrics(data, env, i, start):
     initial_hip_error = start['q'][i, hip] - reference
     result['initial_hip_error_rad'] = initial_hip_error.tolist()
     result['initial_base_xyz_m'] = start['pos'][i].tolist()
-    for phase, name in enumerate(('takeover', 'command', 'release')):
+    for phase, name in enumerate(('takeover', 'command', 'transition' if rolling else 'release')):
         use = d['phase'] == phase
         if not use.any():
             result[name] = dict(censored=True)
@@ -206,7 +246,8 @@ def case_metrics(data, env, i, start):
             err = d['estimator_error_m_s'][use]
             stats['estimator_bias_m_s'] = err.mean(0).tolist()
             stats['estimator_rmse_m_s'] = np.sqrt((err**2).mean(0)).tolist()
-        if not d['commands'][use].any():
+        stationary = not d['commands'][use].any()
+        if stationary:
             offset_load = (load > 8) & (abs(actual_error) > HIP_OFFSET_RAD)
             offset_scrub = d['wheel_contact_lateral_speed'][use][offset_load]
             stats['offset_hip_loaded_scrub_rms_m_s'] = float(np.sqrt(np.mean(offset_scrub**2))) if len(offset_scrub) else None
@@ -239,10 +280,7 @@ def case_metrics(data, env, i, start):
                 before = abs(hip_error[event['first'] - 1, j])
                 if before > HIP_OFFSET_RAD:
                     reductions.append(before - abs(hip_error[event['last'], j]))
-        stats.update(completed_steps=len(steps), completed_zero_command_steps=sum(e['zero_command'] for e in steps),
-                     corrective_landings=corrective_landings(steps, d, hip_error, initial_hip_error, env.dt),
-                     zero_steps_with_hip_offset=len(reductions),
-                     median_step_hip_error_reduction_rad=float(np.median(reductions)) if reductions else None,
+        stats.update(completed_steps=len(steps),
                      posture_correction_steps=sum(e['posture'] for e in steps),
                      catching_steps=sum(e['catch'] for e in steps),
                      steps_by_wheel={s: sum(e['wheel'] == s for e in steps) for s in SIDES},
@@ -251,6 +289,13 @@ def case_metrics(data, env, i, start):
                      median_unloaded_s=float(np.median([e['unloaded_s'] for e in steps])) if steps else None,
                      max_recontact_n=max((e['recontact_n'] for e in steps), default=None),
                      unloaded_wheel_fraction=float((load < 6).mean()))
+        if not rolling or stationary:
+            stats.update(completed_zero_command_steps=sum(e['zero_command'] for e in steps),
+                         zero_steps_with_hip_offset=len(reductions),
+                         median_step_hip_error_reduction_rad=float(np.median(reductions)) if reductions else None)
+        if not rolling or phase == 2 or stationary:
+            stats['corrective_landings'] = corrective_landings(steps, d, hip_error, initial_hip_error, env.dt,
+                                                              eligible=use if rolling and phase == 2 else None)
         if d['desired_swing'][use].any():
             misses = 0
             window_apices = []
@@ -268,7 +313,11 @@ def case_metrics(data, env, i, start):
             stats.update(completed_swings=len(steps), missed_swing_windows=misses,
                          swing_windows=len(window_apices),
                          median_swing_window_apex_m=float(np.median(window_apices)) if window_apices else None)
+        if rolling and phase == 2:
+            stats.update(rolling_outcome(d, use, hip_error, steps, env.dt, stats['censored']))
         result[name] = stats
+    if rolling:
+        return result
     case = CASES[i][0]
     disturbed = case in PUSHES
     if disturbed or any(CASES[i][-1]):
@@ -345,28 +394,34 @@ def rollout(env, policy, schedule, phase_start):
 
 
 def evaluate_recovery(env, runner, args, out, *, actors=None):
-    names, kinds, terrain, friction, command = zip(*CASES)
-
     def tensor(value):
         return torch.as_tensor(value, device=env.device)
 
+    rolling = args.eval_mode == 'rolling_transitions'
+    if rolling:
+        names, terrain, command, final_command = zip(*ROLLING_TRANSITIONS)
+        kinds, friction = [0]*len(names), [1.]*len(names)
+    else:
+        names, kinds, terrain, friction, command = zip(*CASES)
+        final_command = [(0., 0., 0.)]*len(names)
     env.reset_kind_override = tensor(kinds)
     env.terrain_reset_kind[:] = tensor(terrain)
     commands = tensor(command).float()
     zero = torch.zeros_like(commands)
-    schedule = [(2., zero), (3., commands), (5., zero)]
-    push = [names.index(name) for name in PUSHES]
+    schedule = [(2., zero), (3., commands), (5., tensor(final_command).float())]
+    push = [] if rolling else [names.index(name) for name in PUSHES]
 
     def apply_push(phase):
-        if phase == 2:
+        if push and phase == 2:
             force = tensor([[0., lateral, 0.] for lateral, _ in PUSHES.values()])
             env.push_force[push, 0] = force
             env.push_torque[push, 0] = push_moment(force, tensor([height for _, height in PUSHES.values()]))
             env.push_steps_left[push] = round(.16 / env.cfg.sim.dt)
 
     sources = [args.velocity_source] if args.velocity_source else (['truth', 'estimated'] if enabled(env.cfg) else ['truth'])
-    report = dict(metric_schema_version=2, cases=CASES, seed=args.seed if args.seed is not None else env.cfg.seed,
-                  push_duration_s=.16, push_force_y_n_and_height_m=PUSHES,
+    report = dict(metric_schema_version=2, cases=ROLLING_TRANSITIONS if rolling else CASES,
+                  seed=args.seed if args.seed is not None else env.cfg.seed,
+                  push_duration_s=.16 if push else 0., push_force_y_n_and_height_m=PUSHES if push else {},
                   seconds=[x[0] for x in schedule], hip_order=SIDES, hip_offset_threshold_rad=HIP_OFFSET_RAD,
                   step_definition="Wheel unloads below 6 N for at least 40 ms, clears 8 mm and reloads above 8 N. "
                                   "Counted by onset across segment boundaries. Posture and catch counts can overlap. "
@@ -386,6 +441,15 @@ def evaluate_recovery(env, runner, args, out, *, actors=None):
                                     "Training recovery flags are reported separately. Final drift is the last second of "
                                     "horizontal travel including recovery, independent of the training flags.",
                   results={})
+    if rolling:
+        report['step_definition'] = (
+            "A loaded wheel unloads below 6 N for at least 40 ms, clears 8 mm and reloads above 8 N. "
+            "Each step belongs to the command at unload onset. Transition counts exclude a swing already in progress.")
+        report['corrective_landing_definition'] = (
+            "The same wheel must carry more than 8 N after the switch, then complete a physical step. "
+            "Its absolute hip error must exceed 0.06 rad at the switch and before unloading, and remain "
+            "at least 0.015 rad below both values through 0.20 s after recontact during the new command.")
+        report['settle_definition'] = "Applies to zero-command segments only. " + report['settle_definition']
     first = None
     trials = [(source, source) for source in sources]
     saved_clock = env.cfg.phase_observation_mode
@@ -404,8 +468,8 @@ def evaluate_recovery(env, runner, args, out, *, actors=None):
                 env.cfg.phase_guidance = dict(saved_guidance, posture_gate_rad=actor['posture_gate_rad'])
         set_seed(report['seed'])
         env.set_fixed_command((0., 0., 0.))
-        pair = names.index('post_stand'), names.index('post_stand_friction_1.3')
-        env.reset_pairs = [pair]
+        pairs = [] if rolling else [(names.index('post_stand'), names.index('post_stand_friction_1.3'))]
+        env.reset_pairs = pairs
         env.reset()
         env.reset_pairs = []
         initial = [env.dof_pos, env.dof_vel, env.base_pos, env.base_quat, env.base_lin_vel, env.base_ang_vel,
@@ -417,8 +481,9 @@ def evaluate_recovery(env, runner, args, out, *, actors=None):
         initial += [frame[..., :-2] for frame in frames]
         initial = torch.cat([v.flatten(1) for v in initial], dim=1)
         clocks = torch.cat([v[..., -2:].flatten(1) for v in frames], dim=1)
-        torch.testing.assert_close(initial[pair[0]], initial[pair[1]], rtol=0, atol=0)
-        torch.testing.assert_close(clocks[pair[0]], clocks[pair[1]], rtol=0, atol=0)
+        for a, b in pairs:
+            torch.testing.assert_close(initial[a], initial[b], rtol=0, atol=0)
+            torch.testing.assert_close(clocks[a], clocks[b], rtol=0, atol=0)
         if first is None:
             first = initial, clocks
             report['initial_nonclock_state_sha256'] = hashlib.sha256(initial.cpu().numpy().tobytes()).hexdigest()
@@ -438,9 +503,9 @@ def evaluate_recovery(env, runner, args, out, *, actors=None):
             saved = torch.load(actors[label]['checkpoint'], map_location=env.device, weights_only=True)
             policy.load_state_dict(saved['actor_state_dict'], strict=True)
         data = rollout(env, policy, schedule, phase_start=apply_push)
-        report['results'][label] = {name: case_metrics(data, env, i, start) for i, name in enumerate(names)}
+        report['results'][label] = {name: case_metrics(data, env, i, start, rolling=rolling) for i, name in enumerate(names)}
     env.cfg.phase_observation_mode = saved_clock
     env.cfg.phase_guidance = saved_guidance
     write_json(out / 'metrics.json', report)
-    print(f"Recorded {len(CASES)} recovery cases for {', '.join(report['results'])} in {out / 'metrics.json'}", flush=True)
+    print(f"Recorded {len(names)} {args.eval_mode} cases for {', '.join(report['results'])} in {out / 'metrics.json'}", flush=True)
     return report

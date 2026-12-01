@@ -28,7 +28,7 @@ class FixedCommandTests(unittest.TestCase):
         from robot_gym.utils.velocity_estimator import SensorHistory, default_config
         e = self.make_env("go2w")
         e.num_actions = e.actions.shape[1]
-        e.set_fixed_command((0., 0., 0.))
+        e.set_fixed_command((.4, 0., 0.))
         e.sensor_history = SensorHistory(e.num_envs, e.velocity_estimator_spec(),
                                          dict(default_config(), sensor_delay_steps=1), e.device)
         hip = e.joint_names.index('RL_hip_joint')
@@ -50,7 +50,7 @@ class FixedCommandTests(unittest.TestCase):
         torch.testing.assert_close(history, before)
         torch.testing.assert_close(e.next_gait_state, state)
         e.reset_idx(torch.tensor([1]))
-        e.commands.zero_()
+        e.commands[1] = 0.
         e.dof_pos[1, hip] = .08
         e.compute_observations()
         torch.testing.assert_close(history[[0, 2]], before[[0, 2]])
@@ -138,6 +138,8 @@ class FixedCommandTests(unittest.TestCase):
             e.phase = torch.zeros(3)
             e.gait_state = torch.zeros(3, 3)
             e.next_gait_state = torch.zeros_like(e.gait_state)
+            e.swing_priority = torch.zeros(3, 4)
+            e.swing_envelope = torch.zeros_like(e.swing_priority)
             e.hip_obs_columns = [12 + i for i, j in enumerate(e.leg_action_indices)
                                  if e.joint_names[j].endswith('_hip_joint')]
             e.phase_offsets = torch.tensor([0., .5, .5, 0.])

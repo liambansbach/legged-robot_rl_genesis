@@ -35,6 +35,7 @@ class ReferenceTracking(unittest.TestCase):
         env=Go2WEnv.__new__(Go2WEnv)
         env.cfg,env.device,env.dt,env.num_envs=cfg,'cpu',.02,6
         env.commands=torch.tensor([[.5,0,0],[0,.03,0],[0,-.03,0],[0,0,.4],[0,0,-.4],[.2,.1,-.3]])
+        env.swing_envelope = torch.zeros(6, 4)
         env.base_lin_vel=env.commands.clone();env.base_ang_vel=torch.zeros_like(env.commands)
         env.base_ang_vel[:,2]=env.commands[:,2]
         return env
@@ -348,6 +349,7 @@ class ReferenceTracking(unittest.TestCase):
         for phase in torch.arange(80) / 80.:
             env.desired_swing, env.desired_clearance = targets(phase.expand(6), env.commands,
                 torch.tensor([0., .5, .5, 0.]), .65, env.cfg.phase_guidance['apex_m'])
+            env.swing_envelope.copy_(env.desired_swing)
             rate = (env._reward_phase_clearance() * scales.phase_clearance
                     + env._reward_phase_support() * scales.phase_support
                     + env._reward_reference_pose() * scales.reference_pose)
@@ -375,6 +377,57 @@ class ReferenceTracking(unittest.TestCase):
         cost = env._reward_reference_pose()
         self.assertGreater((cost[0] - cost[1]).item(), .35)
         self.assertGreater(cost[1], cost[2])
+
+    def test_alignment_targets_the_offset_hip_and_allows_its_helper_to_lift(self):
+        env = self.fixture()
+        env.commands[:] = torch.tensor([.6, 0., 0.])
+        env.stand_hip_error = torch.zeros(6, 4)
+        env.stand_hip_error[:, 3] = .10  # RR is splayed at swing onset.
+        env.swing_priority = torch.zeros_like(env.swing_envelope)
+        envelope = torch.tensor([1., 0., 0., 1.]).repeat(6, 1)
+        env.desired_swing = env._alignment_swing(envelope)
+        torch.testing.assert_close(env.desired_swing[:, 3], torch.ones(6))
+        self.assertFalse(env.desired_swing[:, :3].any())
+        env.stand_hip_error.zero_()
+        torch.testing.assert_close(env._alignment_swing(envelope), env.desired_swing)
+        env.desired_clearance = .06 * env.desired_swing
+        env.wheel_clearance = torch.zeros(6, 4)
+        env.wheel_clearance[1, 0] = .06  # Raising the other wheel alone earns nothing.
+        env.wheel_clearance[2, 3] = .06
+        env.wheel_clearance[3, [0, 3]] = .06
+        env.recovery_relief = torch.zeros(6)
+        cost = env._reward_phase_clearance()
+        self.assertEqual(cost[0], cost[1])
+        self.assertGreater(cost[0], cost[2])
+        self.assertEqual(cost[2], cost[3])
+        env.recovery_relief.fill_(1.)
+        self.assertTrue((env._reward_phase_clearance() == cost[0]).all())
+        env._alignment_swing(envelope * 0)
+        self.assertFalse(env._alignment_swing(envelope).any())
+        env.commands[:, 1] = .25
+        torch.testing.assert_close(env._alignment_swing(envelope), envelope)
+
+    def test_rolling_hip_preference_leaves_wheel_speed_free(self):
+        env = self.fixture()
+        env.commands = torch.tensor([[0., 0., 0.], [.6, 0., 0.], [-.3, 0., 0.],
+                                     [0., .25, 0.], [0., 0., .8], [.6, 0., 0.]])
+        env.leg_action_indices = [i for i in range(16) if i % 4 != 3]
+        env.hip_indices, env.wheel_action_indices = [0, 4, 8, 12], [3, 7, 11, 15]
+        env.default_dof_pos = torch.zeros(1, 16)
+        env.dof_pos = torch.zeros(6, 16)
+        env.dof_pos[:5, 8] = .10
+        env.dof_vel = torch.ones(6, 16)
+        env.reference_pose_scales = torch.tensor([.08, .12, .12] * 4)
+        env.stand_hip_error = env.dof_pos[:, env.hip_indices].abs()
+        env.recovering = env.balance_catch = torch.zeros(6, dtype=torch.bool)
+        env.recovery_relief = torch.zeros(6)
+        env.next_gait_state = torch.ones(6, 3)
+        cost = env._reward_reference_pose()
+        self.assertGreater(cost[0], cost[1])
+        self.assertEqual(cost[1], cost[2])
+        self.assertGreater(cost[1], cost[3:5].max())
+        self.assertEqual(float(cost[5]), 0.)
+        self.assertFalse(env._reward_wheel_rate_zero()[1:].any())
 
     def test_fresh_fixed_complete_and_rejects_loading(self):
         cfg,train,args=self.resolve()

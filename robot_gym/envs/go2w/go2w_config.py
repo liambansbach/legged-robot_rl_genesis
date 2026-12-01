@@ -90,7 +90,7 @@ class GO2WCfg(BaseConfig):
         self.rewards.phase_objective["wheel_thigh_dx_reference_m"] = list(dx)
         self.commands.sampling["wheel_half_track_m"] = (centers[0][1] - centers[1][1]) / 2
 
-    config_version = 8
+    config_version = 9
     physics_state_version = 3
     seed = 1
     training_resume = None
@@ -269,6 +269,7 @@ class GO2WCfg(BaseConfig):
             'lateral_full_m_s': 0.03,
             'yaw_full_rad_s': 0.25,
             'stepping_fraction': 0.05,
+            'rolling_hip_fraction': 0.5,
         }
         recovery = {
             'hip_enter_rad': .075, 'hip_exit_rad': .045, 'hip_persistence_s': .20,
@@ -314,9 +315,9 @@ class GO2WCfg(BaseConfig):
         'apex_m': 0.06,
         'offsets': {'FL_foot': 0.0, 'FR_foot': 0.5, 'RL_foot': 0.5, 'RR_foot': 0.0},
         'randomize_reset': False,
-        'posture_gate_rad': [.045, .075],  # Measured hip offset at zero command, start/full.
+        'posture_gate_rad': [.045, .075],  # Measured hip offset during standing or rolling, start/full.
     }
-    phase_observation_mode = 'command_or_posture'
+    phase_observation_mode = 'command_or_rolling_posture'
     # Training supervision only. Any changed command, including speed-only,
     # starts a segment; repeated identical values never move the reference.
     straight_motion = {
@@ -406,7 +407,7 @@ class GO2WCfgPPO(LeggedRobotCfgPPO):
 def add_arguments(parser):
     parser.add_argument("--init_stage_from", metavar="CHECKPOINT.pt",
                         help="Start truth PPO with the saved actor and normalizer, a fresh critic and Adam")
-    parser.add_argument("--eval_mode", choices=("nominal", "recovery_screen"), default="nominal")
+    parser.add_argument("--eval_mode", choices=("nominal", "recovery_screen", "rolling_transitions"), default="nominal")
     parser.add_argument("--screen_physics", choices=("saved", "current"), default="saved",
                         help="Wheel contact model for the recovery screen; saved uses the selected run")
 
@@ -451,6 +452,8 @@ def restore_saved_config(saved):
         "env_cfg.rewards.phase_objective.unload_share",
     }, 8: {
         "env_cfg.sim.impratio", "env_cfg.phase_guidance.posture_gate_rad",
+    }, 9: {
+        "env_cfg.rewards.reference_pose.rolling_hip_fraction",
     }}
     excluded = {field: version for version, fields in introduced.items() if env["config_version"] < version
                 for field in fields}
@@ -494,7 +497,7 @@ def restore_saved_config(saved):
 
 
 def critic_width(version):
-    if version not in (2, 3, 4, 5, 6, 7, 8):
+    if version not in (2, 3, 4, 5, 6, 7, 8, 9):
         raise ValueError("Go2-W training schema changed: use the checkpoint's historical source checkout; old rewards/critic inputs will not be replaced by current defaults")
     additional = len(CRITIC_RECOVERY_FIELDS) if version >= 6 else 0
     return 58 + len(CRITIC_REFERENCE_FIELDS) + additional
@@ -506,10 +509,10 @@ def validate_schema(saved):
     width = critic_width(version)
     if (dims.get("num_observations"), dims.get("num_actions"), dims.get("num_privileged_obs")) != (58, 16, width):
         raise ValueError(f"Go2-W schema {version} requires 58 actor inputs, 16 actions and num_privileged_obs={width}")
-    clock = 'command_or_posture' if version == 8 else 'command_demand'
+    clock = {8: 'command_or_posture', 9: 'command_or_rolling_posture'}.get(version, 'command_demand')
     if saved.get('phase_observation_mode') != clock:
         raise ValueError(f"Go2-W schema {version} requires the {clock} clock")
-    physics = 3 if version == 8 else 2
+    physics = 3 if version >= 8 else 2
     if version >= 6 and (saved.get("physics_state_version") != physics or not saved["noise"].get("quiet_trace")):
         raise ValueError(f"Go2-W schema {version} requires physics_state_version={physics} and a quiet trace")
     if version in (5, 6) and 'posture_scrub_fraction' not in saved['rewards']['recovery']:
@@ -526,7 +529,7 @@ def validate_schema(saved):
         if version == 7 and not (0 < phase.get('correction_clearance_m', 0) <= saved['phase_guidance']['apex_m']
                                  and 0 <= phase.get('unload_share', -1) < 1):
             raise ValueError("Invalid saved phase-free corrective clearance settings")
-        if version == 8:
+        if version >= 8:
             gate = saved['phase_guidance'].get('posture_gate_rad', [])
             if len(gate) != 2 or not 0 < gate[0] < gate[1] < math.pi:
                 raise ValueError("Invalid Go2-W posture clock thresholds")
@@ -535,6 +538,8 @@ def validate_schema(saved):
             sim = saved['sim']
             if (sim['friction_cone'], sim.get('impratio'), sim['contact_resolution']) != ('elliptic', 100., 'convex'):
                 raise ValueError("Go2-W physics version 3 requires elliptic friction, impratio=100 and convex contact")
+        if version >= 9 and not 0 <= rewards['reference_pose'].get('rolling_hip_fraction', -1) <= 1:
+            raise ValueError("Go2-W rolling hip reward fraction must be in [0, 1]")
     kernel = saved.get('rewards', {}).get('common_tracking', {}).get('precision_kernel')
     if (version == 2 and kernel not in (None, 'gaussian')
             or version >= 3 and kernel != 'absolute_exponential'):

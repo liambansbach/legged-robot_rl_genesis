@@ -6,6 +6,7 @@ from genesis.utils.geom import inv_quat, transform_by_quat
 
 from robot_gym.envs.base.legged_robot import LeggedRobot
 from . import go2w_config
+from .phase import POSTURE_CLOCK_MODES
 
 
 def lateral_wheel_center_velocity(link_quat, link_vel, link_ang, geometry):
@@ -153,7 +154,9 @@ class Go2WEnv(LeggedRobot):
     def configure_evaluation(cfg, args):
         cfg.phase_guidance["randomize_reset"] = False
         cfg.control.armature_override = None
-        if getattr(cfg.init_state, "stand_reset", None) and getattr(args, "eval_mode", None) != "recovery_screen":
+        if getattr(cfg.init_state, "stand_reset", None) and getattr(args, "eval_mode", None) not in (
+            "recovery_screen", "rolling_transitions"
+        ):
             cfg.init_state.stand_reset["probabilities"] = [1., 0., 0.]
             cfg.terrain.mode = "plane"
 
@@ -262,16 +265,19 @@ class Go2WEnv(LeggedRobot):
             if getattr(self.cfg.init_state, 'stand_reset', None) else " Initial environment reset includes one zero-action policy tick.")
         mode = self.cfg.phase_observation_mode
         metadata["phase"]["observation_mode"] = mode
-        if mode in ("command_demand", "command_or_posture"):
+        if mode == "command_demand" or mode in POSTURE_CLOCK_MODES:
             metadata["phase"]["observation"] = "slots 56:58 = demand * [sin(2*pi*p), cos(2*pi*p)] before embedded normalizer"
             metadata["phase"]["demand"] = {"lateral_start_full_m_s": [.01, .05], "yaw_start_full_rad_s": [.10, .25],
                 "combination": "max of clipped linear ramps, then smoothstep d*d*(3-2*d); invariant under sagittal reflection"}
-            if mode == "command_or_posture":
+            if mode in POSTURE_CLOCK_MODES:
+                rolling = mode == "command_or_rolling_posture"
                 metadata["phase"]["stand_correction"] = {
                     "helper": "deployment_history.posture_phase_features",
-                    "inputs": "Exactly zero commanded velocities; maximum absolute received hip encoder offset from its own reference in radians.",
+                    "inputs": ("Zero lateral/yaw step demand at any longitudinal speed" if rolling else "Exactly zero commanded velocities")
+                              + "; maximum absolute received hip encoder offset from its reference in radians.",
                     "activation": "Smoothstep between posture_gate_rad, combined by max with command demand. Hold amplitude through diagonal swing.",
-                    "budget": "Two periods per correction; rearm on a moving command or half a period below the lower hip threshold.",
+                    "budget": "Two periods per correction; rearm after half a period below the lower hip threshold or "
+                              + ("a lateral/yaw stepping command." if rolling else "a moving command."),
                     "state": "Zero [amplitude, used ticks, quiet ticks] and phase at handover. Commit returned state and advance phase only after issuing the action.",
                     "estimator": "Insert clock into the same acquired sensor frame before history padding/append. Command refresh recomputes only newest live slots."}
         sampling = self.cfg.commands.sampling
@@ -441,6 +447,9 @@ class Go2WEnv(LeggedRobot):
         self.wheel_thigh_dx = torch.zeros_like(self.wheel_clearance)
         self.desired_swing = torch.zeros_like(self.wheel_clearance)
         self.desired_clearance = torch.zeros_like(self.wheel_clearance)
+        if self.cfg.config_version >= 9:
+            self.swing_envelope = torch.zeros_like(self.wheel_clearance)
+            self.swing_priority = torch.zeros_like(self.wheel_clearance)
         self.dx_reference = torch.tensor(self.cfg.rewards.phase_objective["wheel_thigh_dx_reference_m"], device=self.device)
         # Nominal model weight per four supports; independent of DR samples.
         self.nominal_support_load = sum(float(m.get("value")) for m in
@@ -555,12 +564,33 @@ class Go2WEnv(LeggedRobot):
                 diagnostics.add(key, value)
         from .phase import targets
         c = self.cfg.phase_guidance
-        self.desired_swing, self.desired_clearance = targets(
+        swing, clearance = targets(
             self.phase, self.commands, self.phase_offsets, c["stance_fraction"], c["apex_m"], self._step_demand())
+        if self.cfg.config_version >= 9:
+            swing = self._alignment_swing(swing)
+            clearance = c["apex_m"] * swing
+        self.desired_swing, self.desired_clearance = swing, clearance
         contacts = self.robot.get_contacts(exclude_self_contact=False, is_padded=True)
         self.undesired_self_pair_count = undesired_self_contacts(
             contacts, self.robot.link_start, self.self_contact_pairs,
             self.cfg.rewards.contact_force_threshold)
+
+    def _alignment_swing(self, swing):
+        """Set each wheel's minimum lift from its slope-adjusted hip error at swing onset."""
+        low, high = self.cfg.phase_guidance["posture_gate_rad"]
+        excess = (self.stand_hip_error - low).clamp(0., high - low)
+        priority = excess / excess.amax(dim=1, keepdim=True).clamp_min(1e-6)
+        # Keep the selected wheel through its swing even if the hip straightens in the air.
+        ongoing = (self.swing_envelope > 0) & (swing > 0)
+        priority = torch.where(ongoing, self.swing_priority, priority)
+        self.swing_priority.copy_(torch.where(self._alignment_command()[:, None], priority, 1.))
+        self.swing_envelope.copy_(swing)
+        return swing * self.swing_priority
+
+    def _alignment_command(self):
+        """Standing or rolling with no requested lateral/yaw gait."""
+        from .phase import demand
+        return demand(self.commands) == 0
 
     def _update_recovery(self):
         c = self.cfg.rewards.recovery
@@ -575,11 +605,12 @@ class Go2WEnv(LeggedRobot):
             error = (error - allowance[:, None]).clamp_min(0.)
             self.stand_hip_error = error
         hip_error = error.amax(1)
-        self.hip_error_ticks = (self.hip_error_ticks + 1) * (stand & (hip_error > c['hip_enter_rad']))
+        align = self._alignment_command() if self.cfg.config_version >= 9 else stand
+        self.hip_error_ticks = (self.hip_error_ticks + 1) * (align & (hip_error > c['hip_enter_rad']))
         self.hip_settle_ticks = (self.hip_settle_ticks + 1) * (hip_error < c['hip_exit_rad'])
         settle = math.ceil(c['settle_s'] / self.dt)
         self.posture_correction |= self.hip_error_ticks >= math.ceil(c['hip_persistence_s'] / self.dt)
-        self.posture_correction &= stand & (self.hip_settle_ticks < settle)
+        self.posture_correction &= align & (self.hip_settle_ticks < settle)
 
         # Gravity remains body-referenced. A static 4-degree slope is inside the exit band.
         tilt = self.projected_gravity[:, :2].norm(dim=1)
@@ -650,7 +681,7 @@ class Go2WEnv(LeggedRobot):
         return state
 
     def _post_physics_step_callback(self):
-        if self.cfg.phase_observation_mode == 'command_or_posture':
+        if self.cfg.phase_observation_mode in POSTURE_CLOCK_MODES:
             self.gait_state.copy_(self.next_gait_state)
         super()._post_physics_step_callback()
         # Reward/capture used the phase observed by the action just integrated.
@@ -711,8 +742,11 @@ class Go2WEnv(LeggedRobot):
             self.commands, self.robot.get_pos(), self.robot.get_quat(), env_ids, reset=True)
         self.phase[env_ids] = (torch.rand(len(env_ids), device=self.device)
                               if self.cfg.phase_guidance["randomize_reset"] else 0.)
-        if self.cfg.phase_observation_mode == 'command_or_posture':
+        if self.cfg.phase_observation_mode in POSTURE_CLOCK_MODES:
             self.gait_state[env_ids] = 0
+        if self.cfg.config_version >= 9:
+            self.swing_envelope[env_ids] = 0
+            self.swing_priority[env_ids] = 0
         # Installed Genesis 1.4.1 Scene.reset restores state, retaining DOF info
         # (including build-time armature samples) and link mass/COM/inertia.
         self.wheel_clearance[env_ids] = 0
@@ -809,6 +843,8 @@ class Go2WEnv(LeggedRobot):
         self.command_steps_left[env_ids] = torch.where(use_sustained, sustained, short)
 
     def _resample_commands(self, env_ids):
+        from .phase import step_demand
+
         if self._apply_fixed_command(env_ids):
             return
         self._reset_command_timer(env_ids)
@@ -832,6 +868,12 @@ class Go2WEnv(LeggedRobot):
             > self.cfg.commands.linear_deadzone
         ).unsqueeze(1)
         cmd[:, 2] *= cmd[:, 2].abs() > self.cfg.commands.yaw_deadzone
+        if self.cfg.config_version >= 9:
+            # Give a stepping robot time to realign during forward or reverse rolling.
+            straight = (cmd[:, 0] != 0) & (cmd[:, 1:] == 0).all(dim=1)
+            handoff = straight & (step_demand(self.commands[env_ids]) > 0)
+            min_ticks = math.ceil(2 * self.cfg.phase_guidance['period_s'] / self.dt)
+            self.command_steps_left[env_ids] = torch.maximum(self.command_steps_left[env_ids], handoff * min_ticks)
         self.commands[env_ids] = cmd
         stand_ids = env_ids[families == 0]
         long_ids = stand_ids[
@@ -841,7 +883,6 @@ class Go2WEnv(LeggedRobot):
         self.command_steps_left[long_ids] = self._sample_interval_steps(
             self.cfg.commands.long_stand_duration_range, len(long_ids), self.dt
         )
-        from .phase import step_demand
         cfg = self.cfg.commands
         if release:
             self._hold_standing(env_ids[moving & (families == 0)], cfg.long_stand_duration_range)
@@ -938,7 +979,8 @@ class Go2WEnv(LeggedRobot):
     def velocity_estimator_spec(self):
         """Wheel angles stay excluded; all wheel speeds and issued actions remain."""
         legs, joints = len(self.leg_action_indices), self.num_actions
-        phase = 'command_or_posture_phase' if self.cfg.phase_observation_mode == 'command_or_posture' else 'demand_phase'
+        mode = self.cfg.phase_observation_mode
+        phase = f'{mode}_phase' if mode in POSTURE_CLOCK_MODES else 'demand_phase'
         blocks = [("body_gyro", 3, "rad/s", self.obs_scales.ang_vel),
                   ("projected_gravity", 3, "unit vector", 1.),
                   ("command", 3, "m/s, m/s, rad/s", self.commands_scale.tolist()),
@@ -996,7 +1038,7 @@ class Go2WEnv(LeggedRobot):
         )
         from .phase import clock_observation, posture_clock_state
         mode = self.cfg.phase_observation_mode
-        gated = mode == 'command_or_posture'
+        gated = mode in POSTURE_CLOCK_MODES
         # Acquire hip encoders first. With an estimator these may be held or delayed.
         clock = clock_observation(self.phase, self.commands, 'unconditional' if gated else mode)
         self.obs_buf = torch.cat((self.obs_buf, clock), dim=-1)
@@ -1013,7 +1055,7 @@ class Go2WEnv(LeggedRobot):
         if gated:
             hip_error = self.obs_buf[:, self.hip_obs_columns] / self.obs_scales.dof_pos
             self.next_gait_state.copy_(posture_clock_state(self.phase, self.commands, hip_error,
-                                                          self.gait_state, self.cfg.phase_guidance, self.dt))
+                                                          self.gait_state, self.cfg.phase_guidance, self.dt, mode))
             clock = clock * self.next_gait_state[:, :1]
             self.obs_buf[:, -2:] = clock
             clean[:, -2:] = clock
@@ -1043,7 +1085,7 @@ class Go2WEnv(LeggedRobot):
 
     def _step_demand(self):
         from .phase import demand
-        if self.cfg.phase_observation_mode == 'command_or_posture':
+        if self.cfg.phase_observation_mode in POSTURE_CLOCK_MODES:
             return self.next_gait_state[:, 0]
         return demand(self.commands)
 
@@ -1078,7 +1120,8 @@ class Go2WEnv(LeggedRobot):
         from .phase import clearance_error, huber
         c = self.cfg.rewards.phase_objective
         scale = c["clearance_scale_m"]
-        cost = clearance_error(self.wheel_clearance, self.desired_clearance, scale)
+        upper = self.swing_envelope * self.cfg.phase_guidance["apex_m"] if self.cfg.config_version >= 9 else None
+        cost = clearance_error(self.wheel_clearance, self.desired_clearance, scale, upper)
         if self.cfg.config_version >= 8:
             # During a catch, charge the missed planned lift but allow any foot to land.
             planted = huber(self.desired_clearance / scale).mean(dim=1)
@@ -1097,7 +1140,8 @@ class Go2WEnv(LeggedRobot):
 
     def _reward_phase_support(self):
         from .phase import support_error
-        cost = support_error(self.wheel_normal_force, self.desired_swing, self.nominal_support_load)
+        cost = support_error(self.wheel_normal_force, self.desired_swing, self.nominal_support_load,
+                             self.swing_envelope if self.cfg.config_version >= 9 else None)
         if self.cfg.config_version >= 8:
             # The nominal-load baseline removes the benefit of triggering a catch to skip swing.
             return torch.lerp(cost, self.desired_swing.mean(dim=1), self.recovery_relief)
@@ -1106,7 +1150,8 @@ class Go2WEnv(LeggedRobot):
     def _reward_wheel_corridor(self):
         from .phase import corridor_error
         c = self.cfg.rewards.phase_objective
-        cost = corridor_error(self.wheel_thigh_dx, self.dx_reference, self.desired_swing,
+        swing = self.swing_envelope if self.cfg.config_version >= 9 else self.desired_swing
+        cost = corridor_error(self.wheel_thigh_dx, self.dx_reference, swing,
                               c["corridor_stance_m"], c["corridor_swing_m"], c["corridor_scale_m"])
         # Repositioning guidance is active only for requested stepping.
         return self._phased_cost(self._step_demand() * cost)
@@ -1131,9 +1176,13 @@ class Go2WEnv(LeggedRobot):
                 # Each corrected hip contributes even when a second hip is equally far out.
                 hips = huber(self.stand_hip_error / scale)
                 hip_cost = .5 * (hips.sum(dim=1) + hips.amax(dim=1))
-                move = self._stand_motion()
+                move = self._posture_motion()
                 cost *= 1. - move * (1. - self.cfg.rewards.recovery['free_joint_fraction'])
-                return cost + self._stand_mask() * hip_cost + .25 * self.balance_catch
+                weight = self._stand_mask()
+                if self.cfg.config_version >= 9:
+                    rolling = self.cfg.rewards.reference_pose['rolling_hip_fraction']
+                    weight = torch.maximum(weight, rolling * self._alignment_command())
+                return cost + weight * hip_cost + .25 * self.balance_catch
             if self.cfg.config_version >= 7:
                 hip_cost = huber(self.stand_hip_error.amax(1) / scale)
             else:
@@ -1146,15 +1195,16 @@ class Go2WEnv(LeggedRobot):
                 cost += self.cfg.rewards.recovery['moving_catch_cost'] * self.balance_catch * self._step_demand()
         return cost
 
-    def _stand_motion(self):
-        """Release leg posture and wheel speed during a cued step or a short emergency catch."""
-        return torch.maximum(self._stand_mask() * self._step_demand(), self.recovery_relief)
+    def _posture_motion(self):
+        """Relax the leg pose during an alignment step or a short emergency catch."""
+        align = self._alignment_command() if self.cfg.config_version >= 9 else self._stand_mask()
+        return torch.maximum(align * self._step_demand(), self.recovery_relief)
 
     def _reward_wheel_rate_zero(self):
         # Suppress wheel spinning/slipping at rest, separately from body tracking.
         cost = self._stand_mask() * self.dof_vel[:, self.wheel_action_indices].square().mean(dim=1)
         if hasattr(self, 'recovering'):
-            motion = self._stand_motion() if self.cfg.config_version >= 8 else self.recovery_relief
+            motion = self._posture_motion() if self.cfg.config_version >= 8 else self.recovery_relief
             cost = torch.lerp(cost, self.cfg.rewards.recovery['wheel_rate_fraction'] * cost, motion)
         return cost
 

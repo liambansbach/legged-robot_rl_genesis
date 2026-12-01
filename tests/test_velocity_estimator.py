@@ -339,17 +339,19 @@ class VelocityEstimatorTests(unittest.TestCase):
         from robot_gym.utils.export import export_policy
         env = fake_env()
         env.cfg.velocity_estimator = default_config()
-        env.export_metadata = lambda: dict(phase=dict(observation_mode='command_or_posture',
-                                                      posture_gate_rad=[.045, .075]))
+        env.export_metadata = lambda: dict(phase=dict(observation_mode=mode, posture_gate_rad=[.045, .075]))
         with TemporaryDirectory() as folder:
             path = Path(folder)
             source, out = path/'histories.npz', path/'export'
-            for fields in ({}, dict(clock_mode='command_demand'),
-                           dict(clock_mode='command_or_posture', posture_gate_rad=[.06, .10])):
-                np.savez(source, **fields)
-                with self.assertRaisesRegex(ValueError, 'clock mode and hip thresholds'):
-                    export_policy(None, env, out, onnx=True, parity_histories=source)
-                self.assertFalse(out.exists())
+            modes = ('command_or_posture', 'command_or_rolling_posture')
+            for mode, other in zip(modes, reversed(modes)):
+                for fields in ({}, dict(clock_mode='command_demand'),
+                               dict(clock_mode=other, posture_gate_rad=[.045, .075]),
+                               dict(clock_mode=mode, posture_gate_rad=[.06, .10])):
+                    np.savez(source, **fields)
+                    with self.assertRaisesRegex(ValueError, 'clock mode and hip thresholds'):
+                        export_policy(None, env, out, onnx=True, parity_histories=source)
+                    self.assertFalse(out.exists())
 
 
 if __name__ == '__main__':

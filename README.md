@@ -215,6 +215,6 @@ legged-robot_rl_genesis/
 2. Subclass `LeggedRobotCfg` and `LeggedRobotCfgPPO`. Define the reference pose, motor limits, PD gains, observation dimensions and reward scales. Uniform gains can be scalars. The default speed limits come from the URDF. [Go2 configuration](robot_gym/envs/go2/go2_config.py)
 3. Use `LeggedRobot` for standard locomotion, or subclass it for robot-specific rewards and state. `BaseTask` provides the Genesis lifecycle and batched RSL-RL interface. Register the task and its config classes with `task_registry.register("my_robot", MyEnv, MyCfg, MyCfgPPO)`. [Dodo example](robot_gym/envs/dodo/dodo_env.py) · [Task registration](robot_gym/envs/__init__.py)
 
-Train, replay and export use the same commands across tasks. Nominal evaluation and estimator comparison are available for the built-in tasks. The recovery screen and truth-stage actor warm-start are specific to Go2-W. [Go2-W training and evaluation](docs/go2w_training.md) · [Optional estimator](docs/velocity_estimator.md)
+Train, replay and export use the same commands across tasks. Nominal evaluation and estimator comparison are available for the built-in tasks. Go2-W also supports actor warm-starts and screens for recovery and transitions from stepping to rolling. [Go2-W training and evaluation](docs/go2w_training.md) · [Optional estimator](docs/velocity_estimator.md)
 
 For source attribution, asset provenance and unresolved permissions, see the [third-party notices](THIRD_PARTY_NOTICES.md). For questions about the project, contact [Liam Bansbach](mailto:liam.bansbach@tum.de).

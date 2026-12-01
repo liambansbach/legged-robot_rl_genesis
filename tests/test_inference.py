@@ -151,6 +151,36 @@ class InferenceTests(unittest.TestCase):
         speed[-1, 0] = .03
         self.assertFalse(result()['settled_at_end'])
 
+    def test_direct_roll_scores_new_loaded_steps_and_tracks_the_entry_heading(self):
+        from robot_gym.envs.go2w.evaluation.recovery import corrective_landings, physical_steps, rolling_outcome
+        n = 30
+        use = np.arange(n) >= 5
+        commands = np.tile([0., .25, 0.], (n, 1))
+        commands[use] = [.6, 0., 0.]
+        d = dict(commands=commands, base_lin_vel=commands.copy(), base_ang_vel=np.zeros((n, 3)),
+                 base_pos=np.zeros((n, 3)), rpy=np.tile([0., 0., np.pi/2], (n, 1)),
+                 wheel_normal_force=np.full((n, 4), 20.), wheel_clearance=np.zeros((n, 4)),
+                 wheel_center_body=np.zeros((n, 4, 3)), wheel_contact_lateral_speed=np.zeros((n, 4)),
+                 posture_correction=np.zeros(n), balance_catch=np.zeros(n), clock_amplitude=np.zeros(n))
+        d['base_pos'][use, 1] = .012*np.arange(1, use.sum() + 1)
+        d['clock_amplitude'][5:10] = .7
+        hip = np.full((n, 4), -.12)
+        for wheel, first in [(0, 3), (1, 8)]:
+            d['wheel_normal_force'][first:first + 4, wheel] = 2.
+            d['wheel_clearance'][first:first + 4, wheel] = .026
+            hip[first + 4:, wheel] = -.05
+        steps = [e for e in physical_steps(d, .02) if e['step']]
+        stats = corrective_landings(steps, d, hip, hip[0], .02, eligible=use)
+        self.assertEqual([e['wheel'] for e in stats['events']], ['FR'])  # FL already lifted before switch.
+        self.assertAlmostEqual(stats['events'][0]['sustained_hip_error_reduction_rad'], .07)
+        stats = rolling_outcome(d, use, hip, steps[1:], .02, False)
+        self.assertAlmostEqual(stats['clock_stays_off_after_s'], .1)
+        self.assertAlmostEqual(stats['longitudinal_travel_m'], .3)
+        self.assertAlmostEqual(stats['max_cross_track_m'], 0.)
+        np.testing.assert_array_equal(stats['final_tracking_rmse_vx_vy_yaw'], [0., 0., 0.])
+        d['clock_amplitude'][-1] = .4
+        self.assertIsNone(rolling_outcome(d, use, hip, steps[1:], .02, False)['clock_stays_off_after_s'])
+
     def test_explicit_recovery_contact_fixture_retains_saved_contract(self):
         from robot_gym.envs.go2w.evaluation.recovery import configure_screen
         cfg = SimpleNamespace(config_version=6, phase_observation_mode='command_demand',
@@ -241,6 +271,13 @@ class InferenceTests(unittest.TestCase):
         result = case_metrics(data, env, 0, dict(q=np.zeros((1, 16)), pos=np.zeros((1, 3))))
         self.assertTrue(result['stand_outcome']['settled_at_end'])
         self.assertAlmostEqual(result['release']['final_hip_error_rad'][0], .08)
+
+        data['commands'][20:, 0, 0] = -.3
+        result = case_metrics(data, env, 0, dict(q=np.zeros((1, 16)), pos=np.zeros((1, 3))), rolling=True)
+        self.assertNotIn('stand_outcome', result)
+        self.assertNotIn('settled_at_end', result['transition'])
+        self.assertNotIn('completed_zero_command_steps', result['transition'])
+        self.assertAlmostEqual(result['transition']['final_tracking_rmse_vx_vy_yaw'][0], .3)
 
     def test_lateral_windows_displacement_clearance_and_contact_transitions(self):
         data = np.zeros((150, 2, 19))

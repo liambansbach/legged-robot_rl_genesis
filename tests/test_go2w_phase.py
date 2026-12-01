@@ -57,6 +57,44 @@ class PhaseTests(unittest.TestCase):
                 self.assertEqual(float(actual[2, 0]), 0.)
             state = actual
 
+    def test_rolling_correction_transitions_budget_and_portable_parity(self):
+        import numpy as np
+        from robot_gym.envs.go2w.phase import posture_clock_state, clock_observation, demand
+        from robot_gym.utils.deployment_history import posture_phase_features
+        cfg, _ = registered_config()
+        mode = cfg.phase_observation_mode
+        guidance = dict(cfg.phase_guidance, observation_mode=mode)
+        cmd = torch.tensor([[.4, 0., 0.], [-.3, -.01, .10], [.4, .05, 0.],
+                            [-.2, 0., -.16], [.5, 0., .10]])
+        cmd[4, 2] = torch.nextafter(cmd[4, 2], torch.tensor(1.))
+        state = torch.zeros(5, 3)
+        previous = state.numpy().copy()
+        for tick in range(125):
+            phase = torch.full((5,), (tick % 40) / 40.)
+            error = torch.full((5, 4), .12)
+            if tick >= 10:
+                # Release straight and lateral motion during a swing with aligned hips.
+                cmd[0] = 0.
+                cmd[2] = cmd.new_tensor([-.2, .005, 0.])
+                error[[0, 2]] = 0.
+            if tick == 50:
+                cmd[1, 0] = .2  # Reversal inside the deadband keeps the budget.
+            if 82 <= tick < 101 or 102 <= tick < 122:
+                error[1] = 0.
+            actual = posture_clock_state(phase, cmd, error, state, guidance, .02, mode)
+            driver_command = cmd.numpy().astype(np.float64)
+            driver_command[1, 2] = .1000000001  # Within half a float32 ULP of the endpoint.
+            portable, previous = posture_phase_features(phase.numpy(), driver_command, error.numpy(),
+                                                        previous, guidance, .02)
+            clock = clock_observation(phase, cmd, mode, actual[:, 0])
+            np.testing.assert_allclose(portable, clock.numpy(), atol=2e-6)
+            np.testing.assert_allclose(previous, actual.numpy(), atol=2e-6)
+            torch.testing.assert_close(actual[3:, 0], demand(cmd[3:]), rtol=0, atol=0)
+            self.assertTrue((actual[3:, 1] == 0).all())
+            self.assertTrue((actual[[0, 2], 0] == float(tick < 20)).all())
+            self.assertEqual(float(actual[1, 0]), float(tick < 80 or tick >= 122))
+            state = actual
+
     def test_exact_kernel_zero_symmetry_monotonic_bounded_and_large_errors(self):
         from robot_gym.envs.go2w.phase import broad_precision_tracking, huber
         e = torch.tensor([0., 1e-9, .003, .005, .01, .03, .06, .1, .5, 1., 2.], dtype=torch.float64)
@@ -126,6 +164,8 @@ class PhaseTests(unittest.TestCase):
         env.phase = torch.tensor([.2, .7])
         env.gait_state = torch.zeros(2, 3)
         env.next_gait_state = torch.zeros_like(env.gait_state)
+        env.swing_priority = torch.ones(2, 4)
+        env.swing_envelope = torch.full((2, 4), .5)
         env.hip_obs_columns = [12, 15, 18, 21]
         env.phase_offsets = torch.tensor([0., .5, .5, 0.])
         env.commands = torch.tensor([[0., .3, 0.], [0., -.3, 0.]])
@@ -158,6 +198,8 @@ class PhaseTests(unittest.TestCase):
         cfg.phase_guidance["randomize_reset"] = False
         with patch.object(LeggedRobot, "reset_idx"):
             env.reset_idx(torch.tensor([0]))
+        torch.testing.assert_close(env.swing_priority, torch.tensor([[0.]*4, [1.]*4]))
+        torch.testing.assert_close(env.swing_envelope, torch.tensor([[0.]*4, [.5]*4]))
         torch.testing.assert_close(env.phase, torch.tensor([0., .725]))
         env.commands.zero_()
         from robot_gym.envs.go2w.phase import targets

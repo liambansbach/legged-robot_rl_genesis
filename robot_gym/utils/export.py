@@ -68,7 +68,7 @@ def export_policy(runner, env, path, onnx=False, parity_histories=None):
         with np.load(parity_histories, allow_pickle=False) as recording:
             phase = task_metadata.get('phase', {})
             mode = phase.get('observation_mode')
-            if mode and ('clock_mode' in recording or mode == 'command_or_posture'):
+            if mode and ('clock_mode' in recording or 'posture_gate_rad' in phase):
                 if (str(recording.get('clock_mode', '')) != mode or not np.array_equal(
                         np.asarray(recording.get('posture_gate_rad', []), dtype=np.float32),
                         np.asarray(phase.get('posture_gate_rad', []), dtype=np.float32))):
@@ -121,7 +121,7 @@ def export_policy(runner, env, path, onnx=False, parity_histories=None):
         source_config = Path(source_path)
         contract['source_config_sha256'] = hashlib.sha256(source_config.read_bytes()).hexdigest()
         shutil.copyfile(source_config, path / 'training_config.yaml')
-    if enabled(env.cfg) or task_metadata.get('phase', {}).get('observation_mode') == 'command_or_posture':
+    if enabled(env.cfg) or 'posture_gate_rad' in task_metadata.get('phase', {}):
         shutil.copyfile(Path(__file__).with_name('deployment_history.py'), path / 'deployment_history.py')
     if enabled(env.cfg):
         from robot_gym.utils.helpers import class_to_dict

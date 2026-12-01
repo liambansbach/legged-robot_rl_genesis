@@ -81,9 +81,9 @@ class TrainingInitialization(unittest.TestCase):
         cfg, train = task_registry.get_cfgs('go2w')
         cfg, train = update_cfg_from_args(cfg, train, args)
         validate_training(args, cfg, train)
-        self.assertEqual(cfg.config_version, 8)
+        self.assertEqual(cfg.config_version, 9)
         self.assertEqual(cfg.training_resume['phase_observation_mode'], 'command_demand')
-        self.assertEqual(cfg.phase_observation_mode, 'command_or_posture')
+        self.assertEqual(cfg.phase_observation_mode, 'command_or_rolling_posture')
         self.assertIsNone(cfg.velocity_estimator)
         self.assertEqual(train.runner.checkpoint_load_cfg, dict(actor=True, critic=False, optimizer=False, iteration=False))
         self.assertEqual((train.runner.resume, train.algorithm.schedule, train.algorithm.learning_rate),
@@ -118,6 +118,7 @@ class TrainingInitialization(unittest.TestCase):
         old['sim']['friction_cone'] = 'pyramidal'
         old['phase_guidance']['apex_m'] = .05
         rewards = old['rewards']
+        del rewards['reference_pose']['rolling_hip_fraction']
         del rewards['scrub_speed_scale_m_s']
         rewards['phase_objective']['clearance_scale_m'] = .04
         rewards['recovery'].update(hip_enter_rad=.10, hip_exit_rad=.06, posture_scrub_fraction=.35,
@@ -127,6 +128,24 @@ class TrainingInitialization(unittest.TestCase):
         self.assertEqual(class_to_dict(cfg.rewards), rewards)
         self.assertEqual(cfg.phase_guidance, old['phase_guidance'])
         self.assertEqual(cfg.env.num_privileged_obs, 74)
+
+    def test_schema8_saved_clock_and_warm_start_provenance(self):
+        from robot_gym.envs.go2w.go2w_config import stage_parent
+        old = self.saved['env_cfg']
+        old['config_version'] = 8
+        old['phase_observation_mode'] = 'command_or_posture'
+        del old['rewards']['reference_pose']['rolling_hip_fraction']
+        self.config.write_text(yaml.safe_dump(self.saved))
+        cfg, _, _ = self.resolve()
+        self.assertEqual(class_to_dict(cfg.rewards), old['rewards'])
+        self.assertEqual(cfg.phase_observation_mode, 'command_or_posture')
+        parent = stage_parent(self.run/'model_7.pt')
+        self.assertEqual(parent['phase_observation_mode'], cfg.phase_observation_mode)
+        self.assertEqual(parent['posture_gate_rad'], cfg.phase_guidance['posture_gate_rad'])
+        old['phase_observation_mode'] = 'command_or_rolling_posture'
+        self.config.write_text(yaml.safe_dump(self.saved))
+        with self.assertRaisesRegex(ValueError, 'schema 8 requires the command_or_posture clock'):
+            self.resolve()
 
     def test_stage_rejects_reordered_parent_joints(self):
         self.saved['env_cfg']['asset']['joint_names'].reverse()

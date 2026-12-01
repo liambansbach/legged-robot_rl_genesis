@@ -4,6 +4,9 @@ import math
 import torch
 
 
+POSTURE_CLOCK_MODES = ('command_or_posture', 'command_or_rolling_posture')
+
+
 def huber(error):
     magnitude = error.abs()
     return torch.where(magnitude <= 1, .5 * error.square(), magnitude - .5)
@@ -46,7 +49,7 @@ def demand(commands):
     return value.square() * (3 - 2 * value)
 
 
-def posture_clock_state(phase, commands, hip_error, previous, guidance, dt):
+def posture_clock_state(phase, commands, hip_error, previous, guidance, dt, mode='command_or_posture'):
     """Return [amplitude, correction ticks, quiet ticks] for the action about to be issued.
 
     The prior state belongs to the last executed action. Re-reading a boundary with
@@ -55,18 +58,24 @@ def posture_clock_state(phase, commands, hip_error, previous, guidance, dt):
     low, high = guidance['posture_gate_rad']
     error = hip_error.abs().amax(dim=1)
     ramp = ((error - low) / (high - low)).clamp(0, 1)
-    stand = (commands == 0).all(dim=1)
+    motion = demand(commands)
+    if mode == 'command_or_rolling_posture':
+        eligible = motion == 0  # Wheels can roll in either direction without requesting a step.
+    elif mode == 'command_or_posture':
+        eligible = (commands == 0).all(dim=1)
+    else:
+        raise ValueError(f"Unknown posture clock mode: {mode}")
     limit = round(2 * guidance['period_s'] / dt)
     rearm = math.ceil(.5 * guidance['period_s'] / dt)
-    quiet = (previous[:, 2] + 1).clamp_max(rearm) * (error <= low) * stand
+    quiet = (previous[:, 2] + 1).clamp_max(rearm) * (error <= low) * eligible
     elapsed = previous[:, 1]
     correction = ramp.square() * (3 - 2 * ramp) * (elapsed < limit)
     # Diagonals overlap in stance twice per period. Finish an active swing before
     # reducing its amplitude, even if the offset clears or the two-cycle budget expires.
     half_phase = (phase + guidance['offsets']['FL_foot'] + 1e-6).remainder(.5)
     swing = half_phase > guidance['stance_fraction'] - .5 + 2e-6
-    amplitude = torch.maximum(demand(commands), stand * torch.maximum(correction, previous[:, 0] * swing))
-    elapsed = (elapsed + ((elapsed > 0) | (ramp > 0))).clamp_max(limit) * stand * (quiet < rearm)
+    amplitude = torch.maximum(motion, eligible * torch.maximum(correction, previous[:, 0] * swing))
+    elapsed = (elapsed + ((elapsed > 0) | (ramp > 0))).clamp_max(limit) * eligible * (quiet < rearm)
     return torch.stack((amplitude, elapsed, quiet), dim=1)
 
 
@@ -76,7 +85,7 @@ def clock_observation(phase, commands, mode="unconditional", amplitude=None):
     clock = torch.stack((angle.sin(), angle.cos()), dim=-1)
     if mode == "command_demand":
         return demand(commands)[:, None] * clock
-    if mode == "command_or_posture" and amplitude is not None:
+    if mode in POSTURE_CLOCK_MODES and amplitude is not None:
         return amplitude[:, None] * clock
     if mode != "unconditional":
         raise ValueError(f"Unknown phase observation mode: {mode}")
@@ -94,9 +103,10 @@ def targets(phase, commands, offsets, stance_fraction, apex, amplitude=None):
     return swing, apex * swing
 
 
-def clearance_error(actual, desired, length_scale):
-    # Crucially evaluated while loaded too; no event/contact eligibility gate.
-    return huber((actual - desired) / length_scale).mean(dim=1)
+def clearance_error(actual, desired, length_scale, upper=None):
+    """Charge missed clearance under load; a helper wheel may lift within its envelope."""
+    error = actual - desired if upper is None else (desired - actual).relu() + (actual - upper).relu()
+    return huber(error / length_scale).mean(dim=1)
 
 
 def corrective_clearance_error(height, load, target, length_scale, contact_threshold, nominal_load,
@@ -118,10 +128,11 @@ def corrective_clearance_error(height, load, target, length_scale, contact_thres
     return (stance_weight[:, None] * stance + shortfall).amin(dim=1) / height.shape[1]
 
 
-def support_error(loads, desired_swing, nominal_load):
+def support_error(loads, desired_swing, nominal_load, swing_envelope=None):
     normalized = loads.clamp_min(0) / nominal_load
+    stance = 1 - (desired_swing if swing_envelope is None else swing_envelope)
     return (desired_swing * normalized.clamp(max=2).square()
-            + (1 - desired_swing) * torch.relu(.2 - normalized).square()).mean(dim=1)
+            + stance * torch.relu(.2 - normalized).square()).mean(dim=1)
 
 
 def corridor_error(dx, reference, desired_swing, stance_tolerance, swing_tolerance, length_scale):

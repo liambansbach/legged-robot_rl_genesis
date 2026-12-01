@@ -49,26 +49,39 @@ def phase_features(phase, commands, axes, thresholds):
 
 
 def posture_phase_features(phase, commands, hip_error, previous, guidance, policy_dt):
-    """Schema 8. Return two clock slots and next [amplitude, used ticks, quiet ticks].
+    """Return two clock slots and next [amplitude, used ticks, quiet ticks] for schemas 8 and 9.
 
     hip_error is the four received encoder positions minus their references in rad.
     Start each trajectory with zeros in previous. Commit next only after issuing
     the action; refreshing a command at the same boundary reuses previous.
     """
+    mode = guidance.get('observation_mode', 'command_or_posture')
+    rolling = mode == 'command_or_rolling_posture'
+    thresholds = [[.01, .05], [.10, .25]]
+    if rolling:
+        # A float64 driver command may round onto the actor's float32 deadband.
+        commands = np.asarray(commands, dtype=np.float32)
+        hip_error = np.asarray(hip_error, dtype=np.float32)
+        thresholds = np.asarray(thresholds, dtype=np.float32)
     low, high = guidance['posture_gate_rad']
     error = np.max(np.abs(hip_error), axis=1)
     ramp = np.clip((error - low) / (high - low), 0, 1)
-    stand = (commands == 0).all(axis=1)
+    motion = _command_demand(commands, [1, 2], thresholds)
+    if rolling:
+        eligible = motion == 0
+    elif mode == 'command_or_posture':
+        eligible = (commands == 0).all(axis=1)
+    else:
+        raise ValueError(f"Unknown posture clock mode: {mode}")
     limit = round(2 * guidance['period_s'] / policy_dt)
     rearm = int(np.ceil(.5 * guidance['period_s'] / policy_dt))
-    quiet = np.minimum(previous[:, 2] + 1, rearm) * (error <= low) * stand
+    quiet = np.minimum(previous[:, 2] + 1, rearm) * (error <= low) * eligible
     elapsed = previous[:, 1]
     correction = ramp**2 * (3 - 2*ramp) * (elapsed < limit)
     half_phase = (phase + guidance['offsets']['FL_foot'] + 1e-6) % .5
     swing = half_phase > guidance['stance_fraction'] - .5 + 2e-6
-    motion = _command_demand(commands, [1, 2], [[.01, .05], [.10, .25]])
-    amplitude = np.maximum(motion, stand * np.maximum(correction, previous[:, 0] * swing))
-    elapsed = np.minimum(elapsed + ((elapsed > 0) | (ramp > 0)), limit) * stand * (quiet < rearm)
+    amplitude = np.maximum(motion, eligible * np.maximum(correction, previous[:, 0] * swing))
+    elapsed = np.minimum(elapsed + ((elapsed > 0) | (ramp > 0)), limit) * eligible * (quiet < rearm)
     angle = 2*np.pi*phase
     clock = np.stack((np.sin(angle), np.cos(angle)), axis=-1) * amplitude[:, None]
     return clock, np.stack((amplitude, elapsed, quiet), axis=1)

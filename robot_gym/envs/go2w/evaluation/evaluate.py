@@ -382,14 +382,15 @@ def evaluate(args):
     from robot_gym.utils.velocity_estimator import inference_policy, selected_velocity_source
     if args.steps < 2:
         raise ValueError("--steps must be at least 2")
-    if args.screen_physics != "saved" and args.eval_mode != "recovery_screen":
-        raise ValueError("--screen_physics current requires --eval_mode recovery_screen")
+    screen = args.eval_mode in ("recovery_screen", "rolling_transitions")
+    if args.screen_physics != "saved" and not screen:
+        raise ValueError("--screen_physics current requires recovery_screen or rolling_transitions")
     cfg, train_cfg, checkpoint = task_registry.resolve_replay(args)
     velocity_source = selected_velocity_source(cfg, args.velocity_source)
     actors = None
     if args.comparison_checkpoint:
-        if args.eval_mode != "recovery_screen" or args.velocity_source != "truth":
-            raise ValueError("A paired recovery screen requires --eval_mode recovery_screen --velocity_source truth")
+        if not screen or args.velocity_source != "truth":
+            raise ValueError("Paired screens require recovery_screen or rolling_transitions and --velocity_source truth")
         from ..go2w_config import stage_parent
         actors = {}
         for label, path in (("truth", checkpoint), ("comparison_truth", args.comparison_checkpoint)):
@@ -401,7 +402,7 @@ def evaluate(args):
         raise ValueError(f"Refusing to overwrite evaluation evidence: {out}")
     original_cfg = class_to_dict(cfg)
     reference = {"saved_config": args.resolved_config_path, "sha256": sha256(args.resolved_config_path)}
-    if args.eval_mode == "recovery_screen":
+    if screen:
         from .recovery import configure_screen
         configure_screen(cfg, args)
     else:
@@ -415,7 +416,7 @@ def evaluate(args):
         cfg.env.capture_closed_loop = cfg.env.capture_precision = True
     from robot_gym.utils.replay import configure_nominal
     configure_nominal(cfg, args)
-    if args.eval_mode == "recovery_screen":
+    if screen:
         cfg.sim.batch_links_info = cfg.sim.batch_dofs_info = True
         cfg.env.episode_length_s = 60.
     env, _ = task_registry.make_env("go2w", args=args, env_cfg=cfg)
@@ -424,7 +425,7 @@ def evaluate(args):
     runner, train_cfg = task_registry.make_alg_runner(
         env, args=args, train_cfg=train_cfg, save_config=False
     )
-    if args.eval_mode != "recovery_screen":
+    if not screen:
         policy = inference_policy(runner, env, getattr(args, "velocity_source", None))
     elif args.velocity_source is None and cfg.velocity_estimator:
         velocity_source = ["truth", "estimated"]
@@ -449,7 +450,7 @@ def evaluate(args):
         ),
     )
     write_json(out / "loaded_properties.json", loaded_properties(env))
-    if args.eval_mode == "recovery_screen":
+    if screen:
         from .recovery import evaluate_recovery
         try:
             evaluate_recovery(env, runner, args, out, actors=actors)

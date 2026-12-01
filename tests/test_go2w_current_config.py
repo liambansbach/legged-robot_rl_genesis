@@ -123,6 +123,7 @@ class CurrentConfig(unittest.TestCase):
         saved = dict(env_cfg=class_to_dict(cfg), train_cfg=class_to_dict(train))
         old = saved['env_cfg']
         old['config_version'] = 4
+        del old['rewards']['reference_pose']['rolling_hip_fraction']
         old['phase_observation_mode'] = 'command_demand'
         del old['phase_guidance']['posture_gate_rad']
         del old['sim']['impratio']
@@ -325,6 +326,35 @@ class CurrentConfig(unittest.TestCase):
         env._resample_commands(torch.arange(6))
         self.assertFalse(env.commands.any())
         self.assertTrue((env.command_steps_left >= 3 / env.dt).all())
+
+    def test_stepping_to_straight_holds_two_periods_without_resampling(self):
+        ids = torch.arange(1, 7)
+        families = torch.tensor([1, 1, 1, 1, 1, 5])
+        previous = torch.tensor([[0., .2, 0.], [0., 0., -.6], [0., 0., 0.],
+                                 [.4, 0., 0.], [0., -.2, 0.], [0., 0., .6]])
+        next_cmd = torch.tensor([[.4, 0., 0.], [-.3, 0., 0.], [.4, 0., 0.],
+                                 [.4, 0., 0.], [.005, 0., 0.], [0., .2, 0.]])
+        states = []
+        for version in (8, 9):
+            env = sampler_fixture(8)
+            env.cfg.config_version = version
+            cfg = env.cfg.commands
+            cfg.short_command_duration_range = [.5, .5]
+            cfg.sustained_command_probability = cfg.discovery_segment_probability = 0.
+            cfg.sampling['release_probability'] = 0.
+            cfg.holds['long_hold_probability'] = cfg.holds['extended_hold_probability'] = 0.
+            env.commands[ids] = previous
+            torch.manual_seed(321)
+            with patch('torch.multinomial', return_value=families), patch(
+                    'robot_gym.envs.go2w.go2w_env.navigation_commands',
+                    return_value=(next_cmd.clone(), torch.zeros_like(families))):
+                env._resample_commands(ids)
+            states.append(torch.get_rng_state())
+            handoff = 80 if version == 9 else 25
+            self.assertEqual(env.command_steps_left.tolist(), [0, handoff, handoff, 25, 25, 25, 25, 0])
+            self.assertEqual(env.commands[ids, 0].tolist(), next_cmd[:, 0].masked_fill(
+                next_cmd[:, 0].abs() < cfg.linear_deadzone, 0.).tolist())
+        self.assertTrue(torch.equal(*states))
 
     def test_push_tiers_explicit_strong_branch_and_norm(self):
         cfg, _, _ = resolved()
