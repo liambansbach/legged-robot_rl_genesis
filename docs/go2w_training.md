@@ -31,6 +31,8 @@ Stage initialization transfers the actor, its normalizer and action standard dev
 
 Read value loss, measured KL and action standard deviations together with the per-command rewards in `diagnostics.jsonl`. Watch falls, catch time outside disturbance windows, hip RMS/peaks and time above 10 Nm. Compare recovery occupancy and mean reward by command family. A sustained nonterminal return below −0.025 per tick warrants inspecting the fall incentive at γ = 0.995 and terminal cost −5. The threshold assumes a constant future reward. The matched screen measures actual unload/lift/reload events, braking distance, subsequent drift, recovery displacement, settling and high-friction behavior.
 
+In each phase of `metrics.json`, `corrective_landings` counts steps that start from observed wheel support at zero command and improve the stepping hip. Its error must exceed 0.06 rad at stand entry and before lift-off, then stay at least 0.015 rad below both values for 0.20 s after recontact. Each confirmed step includes wheel clearance and horizontal base travel during the swing. Read these alongside the full stop path and final hip errors.
+
 ## Refit the estimator
 
 After selecting a truth actor, freeze it and fit the history estimator on its rollout states using clean body-frame simulator velocity. The example uses checkpoint 99. Its output run has its own checkpoint numbering.

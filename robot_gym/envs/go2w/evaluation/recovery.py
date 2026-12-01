@@ -98,6 +98,39 @@ def physical_steps(data, dt):
     return events
 
 
+def corrective_landings(steps, data, hip_error, initial_hip_error, dt):
+    """Assess completed swings against the same hip's physical error at stand entry and before lift."""
+    moving = data['commands'].any(axis=1)
+    hold = int(np.ceil(.2 / dt))
+    confirmed = []
+    assessed = incomplete = 0
+    for event in steps:
+        if not event['zero_command']:
+            continue
+        first, last = event['first'], event['last']
+        wheel = SIDES.index(event['wheel'])
+        previous_motion = np.flatnonzero(moving[:first])
+        stand = previous_motion[-1] + 1 if len(previous_motion) else 0
+        if not (data['wheel_normal_force'][stand:first, wheel] > 8).any():
+            continue
+        entry = hip_error[stand - 1, wheel] if stand else initial_hip_error[wheel]
+        baseline = min(abs(entry), abs(hip_error[first - 1, wheel]))
+        if baseline <= HIP_OFFSET_RAD:
+            continue
+        end = last + hold
+        if end >= len(moving) or moving[last:end + 1].any():
+            incomplete += 1
+            continue
+        assessed += 1
+        reduction = baseline - abs(hip_error[last:end + 1, wheel]).max()
+        if reduction >= .015:
+            xy = data['base_pos'][first - 1:last + 1, :2]
+            confirmed.append(dict(wheel=event['wheel'], apex_m=event['apex_m'],
+                                  base_path_m=float(np.linalg.norm(np.diff(xy, axis=0), axis=1).sum()),
+                                  sustained_hip_error_reduction_rad=float(reduction)))
+    return dict(count=len(confirmed), assessed=assessed, incomplete_followups=incomplete, events=confirmed)
+
+
 def stand_outcome(velocity, rates, rpy, hip_error, recovering, limits, dt, censored):
     """Settled means speed, hip error and balance remain quiet through the final 250 ms."""
     quiet = ((np.linalg.norm(velocity[:, :2], axis=1) <= .02) & (abs(rates[:, 2]) <= .03)
@@ -125,7 +158,8 @@ def case_metrics(data, env, i, start):
     reference = env.default_dof_pos[0, hip].cpu().numpy()
     hip_error = d['dof_pos'][:, hip] - reference
     settle_error = d.get('stand_hip_error', hip_error)
-    result['initial_hip_error_rad'] = (start['q'][i, hip] - reference).tolist()
+    initial_hip_error = start['q'][i, hip] - reference
+    result['initial_hip_error_rad'] = initial_hip_error.tolist()
     result['initial_base_xyz_m'] = start['pos'][i].tolist()
     for phase, name in enumerate(('takeover', 'command', 'release')):
         use = d['phase'] == phase
@@ -187,6 +221,7 @@ def case_metrics(data, env, i, start):
                 if before > HIP_OFFSET_RAD:
                     reductions.append(before - abs(hip_error[event['last'], j]))
         stats.update(completed_steps=len(steps), completed_zero_command_steps=sum(e['zero_command'] for e in steps),
+                     corrective_landings=corrective_landings(steps, d, hip_error, initial_hip_error, env.dt),
                      zero_steps_with_hip_offset=len(reductions),
                      median_step_hip_error_reduction_rad=float(np.median(reductions)) if reductions else None,
                      posture_correction_steps=sum(e['posture'] for e in steps),
@@ -317,6 +352,12 @@ def evaluate_recovery(env, runner, args, out, *, actors=None):
                                   "Swing-window apex includes missed windows, with zero height for continuously loaded wheels. "
                                   "Hip error reduction is the decrease in absolute error of the stepping hip from before "
                                   "unloading through recontact at zero command.",
+                  corrective_landing_definition="The same wheel must carry more than 8 N during this zero-command "
+                      "hold before its completed step. Absolute hip error must exceed 0.06 rad "
+                      "in the same hip at stand entry (reset pose or last moving sample) and before unloading. "
+                      "Error must stay at least 0.015 rad below both values from recontact through the next 0.20 s "
+                      "at uninterrupted zero command. Assessed excludes interrupted or truncated follow-up. "
+                      "Base path sums horizontal travel from the pre-unload sample through recontact.",
                   settle_definition="Uninterrupted final 250 ms within the saved hip/tilt/rate exit limits, planar speed "
                                     "at most 0.02 m/s, yaw rate at most 0.03 rad/s and both recovery flags clear. "
                                     "From schema 7 only the hip error beyond the local slope allowance counts for settling. "

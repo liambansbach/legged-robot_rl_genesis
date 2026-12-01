@@ -72,6 +72,64 @@ class InferenceTests(unittest.TestCase):
         self.assertEqual(steps[0]['recontact_n'], 9.)
         self.assertEqual([e['wheel'] for e in events if e['censored']], ['RR', 'RR'])
 
+    def test_corrective_landing_requires_existing_offset_and_sustained_same_hip_gain(self):
+        from robot_gym.envs.go2w.evaluation.recovery import corrective_landings, physical_steps
+        n = 20
+        dt = .02
+        data = dict(commands=np.zeros((n, 3)), wheel_normal_force=np.full((n, 4), 12.),
+                    wheel_clearance=np.zeros((n, 4)), wheel_center_body=np.zeros((n, 4, 3)),
+                    posture_correction=np.zeros(n), balance_catch=np.zeros(n), base_pos=np.zeros((n, 3)))
+        data['wheel_normal_force'][4:7, 1] = 2.
+        data['wheel_clearance'][4:7, 1] = .024
+        data['base_pos'][4:, 0] = .03
+        data['base_pos'][6:, 1] = .04
+        initial = np.array([0., -.12, 0., 0.])
+        error = np.zeros((n, 4))
+        error[3:7, 1] = -.16
+        error[7:, 1] = -.07
+        error[17, 1] = -.10  # Last sample of the 200 ms follow-up.
+
+        def result(stop=n):
+            trajectory = {key: value[:stop] for key, value in data.items()}
+            steps = [e for e in physical_steps(trajectory, dt) if e['step']]
+            return corrective_landings(steps, trajectory, error[:stop], initial, dt)
+
+        stats = result()
+        self.assertEqual((stats['count'], stats['assessed'], stats['incomplete_followups']), (1, 1, 0))
+        landing, = stats['events']
+        self.assertEqual(landing['wheel'], 'FR')
+        self.assertAlmostEqual(landing['apex_m'], .024)
+        self.assertAlmostEqual(landing['base_path_m'], .07)
+        self.assertAlmostEqual(landing['sustained_hip_error_reduction_rad'], .02)
+        self.assertEqual(result(17)['incomplete_followups'], 1)  # Fall or end before follow-up.
+
+        initial[1] = .01  # The policy created this offset after reset.
+        self.assertEqual(result()['assessed'], 0)
+        data['commands'][:2, 1] = .25
+        error[1, 1] = -.14  # The last moving state is now the physical stand-entry pose.
+        self.assertAlmostEqual(result()['events'][0]['sustained_hip_error_reduction_rad'], .04)
+        error[3, 1] = -.11  # The landing improved only 0.01 rad versus pre-lift.
+        self.assertEqual(result()['count'], 0)
+        error[3, 1] = -.16
+        error[17, 1] = -.135  # Immediate improvement did not persist.
+        self.assertEqual(result()['count'], 0)
+        data['commands'][17, 1] = -.25
+        self.assertEqual(result()['incomplete_followups'], 1)
+        data['commands'][4, 1] = .25  # The swing started while moving.
+        self.assertEqual(result()['incomplete_followups'], 0)
+        self.assertEqual(result()['assessed'], 0)
+
+        data['commands'][:] = 0.
+        data['commands'][:4, 1] = .25  # Already unloading on the first zero tick.
+        error[17, 1] = -.10
+        self.assertEqual(result()['assessed'], 0)
+        data['commands'][3, 1] = 0.
+        error[2, 1] = -.15
+        data['wheel_normal_force'][3, 1] = 7.  # Previous stance came only from motion.
+        self.assertEqual(result()['assessed'], 0)
+        data['wheel_normal_force'][3, 1] = 12.
+        self.assertEqual(result()['count'], 1)
+
     def test_sustained_stand_requires_motion_posture_and_balance_to_settle(self):
         from robot_gym.envs.go2w.evaluation.recovery import stand_outcome
         n = 30
@@ -136,6 +194,7 @@ class InferenceTests(unittest.TestCase):
         self.assertEqual(result['takeover']['posture_correction_steps'], 1)
         self.assertEqual(result['takeover']['zero_steps_with_hip_offset'], 1)
         self.assertAlmostEqual(result['takeover']['median_step_hip_error_reduction_rad'], .10)
+        self.assertEqual(result['takeover']['corrective_landings']['assessed'], 0)
         self.assertAlmostEqual(result['takeover']['offset_hip_loaded_scrub_rms_m_s'],
                                np.sqrt((.06**2 + 10 * .02**2) / 11))
         self.assertAlmostEqual(result['takeover']['final_base_tilt_rms_deg'], 4.)
