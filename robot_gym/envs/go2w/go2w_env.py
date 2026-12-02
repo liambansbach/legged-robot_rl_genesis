@@ -123,8 +123,7 @@ def navigation_commands(families, ranges, cfg):
 
 def horizontal_push_force(draws, mixture):
     """One tier, magnitude and azimuth per event; draws are independent U[0,1)."""
-    # Sum in Python precision before casting; .80 + .15 must not move the
-    # float32 .95 tier boundary by an extra representable value.
+    # Round each cumulative boundary to the simulation dtype only once.
     probabilities = mixture['probabilities']
     boundaries = draws.new_tensor([sum(probabilities[:i]) for i in range(1, len(probabilities))])
     limits = draws.new_tensor(mixture['magnitude_ranges_n'])

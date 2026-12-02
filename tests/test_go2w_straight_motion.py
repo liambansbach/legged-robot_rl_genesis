@@ -202,8 +202,8 @@ class StraightMotionTests(unittest.TestCase):
         env.reward_scales = class_to_dict(env.cfg.rewards.scales)
         env._prepare_reward_function()
         self.assertAlmostEqual(env.reward_scales['tracking_yaw'], .016)
-        for name in ('straight_cross_track', 'straight_heading'):
-            self.assertAlmostEqual(env.reward_scales[name], -.002)
+        self.assertAlmostEqual(env.reward_scales['straight_cross_track'], -.13 * env.dt)
+        self.assertAlmostEqual(env.reward_scales['straight_heading'], -.15 * env.dt)
         self.assertEqual(env.reward_scales['termination'], -5.)
 
     def test_actor_normalizer_and_export_are_isolated_from_reference(self):

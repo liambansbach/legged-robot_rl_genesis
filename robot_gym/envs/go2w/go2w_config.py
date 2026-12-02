@@ -139,9 +139,9 @@ class GO2WCfg(BaseConfig):
         sustained_command_duration_range = [1.5, 3.0]
         sustained_command_probability = 0.3
         long_stand_probability = 0.25
-        long_stand_duration_range = [3.0, 6.0]
+        long_stand_duration_range = [5.0, 8.0]
         discovery_segment_probability = 0.8
-        discovery_segment_duration_range = [2.0, 4.0]
+        discovery_segment_duration_range = [3.0, 6.0]
         sampling = {
             'tier_probabilities': [0.8, 0.1, 0.1],
             'reserve_ranges': {
@@ -154,7 +154,7 @@ class GO2WCfg(BaseConfig):
             'mixed_wheel_budget_m_s': 1.30,  # Rolling limit is 18 rad/s * 0.09167 m.
         }
         holds = {
-            'eligible_families': ['stand', 'straight', 'arc', 'lateral'],
+            'eligible_families': ['stand', 'straight', 'arc', 'yaw', 'lateral'],
             'long_hold_probability': 0.04,
             'extended_hold_probability': 0.015,
             'long_hold_s': [8.0, 15.0],
@@ -229,7 +229,7 @@ class GO2WCfg(BaseConfig):
         # Half of pushes act at the base COM, half above it (world vertical).
         push_height_range_m = [0.04, 0.14]
         push_force_mixture = {
-            'probabilities': [0.8, 0.15, 0.05],
+            'probabilities': [0.60, 0.25, 0.15],
             'magnitude_ranges_n': [[20.0, 50.0], [50.0, 100.0], [100.0, 150.0]],
         }
         push_interval_range_s = [5.0, 10.0]
@@ -249,7 +249,7 @@ class GO2WCfg(BaseConfig):
         common_tracking = {
             'precision_kernel': 'absolute_exponential',
             'broad_scales': [0.25, 0.15, 0.35],
-            'precision_scales': [0.03, 0.03, 0.03],
+            'precision_scales': [0.02, 0.03, 0.03],  # vx and vy in m/s, yaw rate in rad/s.
             'beta': [0.25, 0.25, 0.25],
         }
         contact_force_threshold = 8.0
@@ -293,8 +293,8 @@ class GO2WCfg(BaseConfig):
             reference_height = -1.0
             reference_pose = -0.5
             sensor_vertical_velocity = -1.0
-            straight_cross_track = -0.1
-            straight_heading = -0.1
+            straight_cross_track = -0.13
+            straight_heading = -0.15
             termination = -5.0
             torque_limits = -0.5
             tracking_x = 1.0

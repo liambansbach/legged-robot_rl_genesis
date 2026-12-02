@@ -325,7 +325,7 @@ class CurrentConfig(unittest.TestCase):
         env.cfg.commands.sampling['release_probability'] = 1.
         env._resample_commands(torch.arange(6))
         self.assertFalse(env.commands.any())
-        self.assertTrue((env.command_steps_left >= 3 / env.dt).all())
+        self.assertTrue((env.command_steps_left >= 5 / env.dt).all())
 
     def test_stepping_to_straight_holds_two_periods_without_resampling(self):
         ids = torch.arange(1, 7)
@@ -364,13 +364,13 @@ class CurrentConfig(unittest.TestCase):
                              torch.linspace(0., 1., 200, dtype=torch.float64),
                              torch.linspace(0., 1., 200, dtype=torch.float64)), dim=1)
         force, tier = horizontal_push_force(draws, mixture)
-        self.assertEqual(torch.bincount(tier).tolist(), [160, 30, 10])
+        self.assertEqual(torch.bincount(tier).tolist(), [120, 50, 30])
         norm = force.norm(dim=1)
         for index, (lo, hi) in enumerate(mixture['magnitude_ranges_n']):
             self.assertTrue(((norm[tier == index] >= lo - 1e-10) & (norm[tier == index] <= hi + 1e-10)).all())
         self.assertLessEqual(float(norm.max()), 150. + 1e-10)
         self.assertEqual(float(force[:, 2].abs().sum()), 0.)
-        _, edges = horizontal_push_force(torch.tensor([[.799, .5, .5], [.80, .5, .5], [.949, .5, .5], [.95, .5, .5]]), mixture)
+        _, edges = horizontal_push_force(torch.tensor([[.599, .5, .5], [.60, .5, .5], [.849, .5, .5], [.85, .5, .5]]), mixture)
         self.assertEqual(edges.tolist(), [0, 1, 1, 2])
         endpoint = torch.ones(1000, 3)
         endpoint[:, 0] = .99
