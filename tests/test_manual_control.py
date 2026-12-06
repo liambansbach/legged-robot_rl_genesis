@@ -153,6 +153,7 @@ class ManualControlTests(unittest.TestCase):
             limits = tuple(tuple(getattr(cfg.commands.ranges, name))
                            for name in ("lin_vel_x", "lin_vel_y", "ang_vel_yaw"))
             e.sim.viewer.is_alive.return_value = True
+            e.sim.viewer.realtime_factor = 1.0
             e.sim.viewer.lock = nullcontext()
             e.sim.envs_offset = np.array([[2., -1., 0.]])
             e.max_episode_length = 1000
@@ -160,10 +161,16 @@ class ManualControlTests(unittest.TestCase):
             if task == "go2w":
                 e.phase[:] = .17
             history = e.action_history.clone()
-            axes = ((-.3, 0., .3), (0., 1., 0.), (0., 0., 0.))
+            # Go2-W also checks a full-stick corner that was never sampled in training.
+            axes = ((-.3, 0., .3), (1., 1., 1.) if task == "go2w" else (0., 1., 0.), (0., 0., 0.))
             changed_limits = adjust_limits(limits, 1, .1)
             expected = [scale_axes(value, limits if tick == 0 else changed_limits)
                         for tick, value in enumerate(axes)]
+            if task == "go2w":
+                from robot_gym.utils.deployment_history import limit_command
+                self.assertEqual(expected[1], (1., .4, 1.))
+                expected = [limit_command(value, e.command_envelope()) for value in expected]
+                np.testing.assert_allclose(expected[1], (.75, .3, .75))
             seen = []
             def policy(obs):
                 command = torch.tensor(expected[len(seen)]).expand(3, -1)
@@ -209,13 +216,48 @@ class ManualControlTests(unittest.TestCase):
             with patch.object(task_registry, "resolve_replay", return_value=(cfg, train, Path("model_1999.pt"))), \
                  patch.object(task_registry, "make_env", side_effect=make_env), \
                  patch.object(task_registry, "make_alg_runner", return_value=(runner, train)), \
-                 patch("robot_gym.utils.manual_control.KeyboardInput", return_value=keyboard):
+                 patch("robot_gym.utils.manual_control.KeyboardInput", return_value=keyboard), \
+                 patch("robot_gym.scripts.play.Rate") as rate:
                 play(arguments("--task", task, "--manual_control", *extra))
+            # Viewer replay paces whole policy ticks; Genesis' physics-step pacer stays off.
+            rate.assert_called_once_with(1 / e.dt)
+            self.assertEqual(rate.return_value.sleep.call_count, len(seen))
+            self.assertIsNone(e.sim.viewer._realtime_pacer)
             e.sim.viewer.set_camera_pose.assert_called_once()
             np.testing.assert_array_equal(e.sim.viewer.set_camera_pose.call_args.kwargs["lookat"], [2., -1., 0.])
             e.sim.viewer.follow_entity.assert_not_called()
             self.assertEqual(len(seen), 3)
             keyboard.close.assert_called_once()
+
+    def test_policy_tick_clock_follows_viewer_slider(self):
+        from robot_gym.scripts.play import PolicyTickClock
+        viewer = SimpleNamespace(realtime_factor=1.0, _realtime_pacer=object())
+        with patch("robot_gym.scripts.play.Rate") as rate:
+            clock = PolicyTickClock(viewer, .02)
+            self.assertIsNone(viewer._realtime_pacer)
+            clock.sleep()
+            clock.sleep()
+            rate.assert_called_once_with(50.)
+            # Moving the slider makes Genesis rebuild its physics-step pacer.
+            viewer.realtime_factor, viewer._realtime_pacer = 2.0, object()
+            clock.sleep()
+            self.assertIsNone(viewer._realtime_pacer)
+            self.assertEqual(rate.call_args.args, (100.,))
+            viewer.realtime_factor = None  # "Uncapped"
+            clock.sleep()
+            self.assertEqual(rate.call_count, 2)
+            self.assertEqual(rate.return_value.sleep.call_count, 3)
+
+    def test_device_selects_physics_and_inference_with_rl_device_alias(self):
+        args = arguments("--device", "cpu")
+        self.assertEqual((args.device, args.rl_device, args.sim_device, args.sim_device_type), ("cpu",) * 4)
+        self.assertEqual(arguments("--rl_device", "cpu").rl_device, "cpu")
+        default = arguments()
+        self.assertEqual((default.device, default.rl_device, default.sim_device_id), ("cuda:0", "cuda:0", 0))
+        self.assertEqual(arguments("--device", "cuda").rl_device, "cuda")
+        for value in ("cuda:1", "gpu", "cpu:0", "cuda:x", "cuda:", "cpu:"):
+            with self.subTest(device=value), patch("sys.stderr"), self.assertRaises(SystemExit):
+                arguments("--device", value)
 
     def test_conflicts_defaults_and_optional_dependency(self):
         self.assertEqual(arguments().steps, 1000)

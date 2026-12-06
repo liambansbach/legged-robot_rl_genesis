@@ -1,7 +1,10 @@
 """Replay a saved policy with sampled, fixed or keyboard commands."""
 
+from time import perf_counter
+
 import torch
 import genesis as gs
+from genesis.utils.tools import Rate
 
 from robot_gym.envs import *  # noqa: F401,F403 - register tasks
 from robot_gym.utils import get_args, task_registry
@@ -28,6 +31,34 @@ def configure_play(cfg, args):
         cfg.terrain.mode = "mild"
         cfg.terrain.reset_patch = patch
     cfg.terrain.curriculum = False
+
+
+class PolicyTickClock:
+    """Hold each complete policy tick to the viewer's realtime factor.
+
+    Genesis paces every physics step and does not credit inference, observation and
+    viewer work between policy ticks, so a decimated controller falls below 1x even
+    when one whole tick fits in its time budget. The viewer's realtime slider still
+    selects the target factor; "Uncapped" disables pacing.
+    """
+
+    def __init__(self, viewer, dt):
+        self.viewer, self.dt = viewer, dt
+        self.factor, self.rate = None, None
+        self.viewer_pacing_off()
+
+    def viewer_pacing_off(self):
+        # Genesis 1.4 rebuilds this physics-step pacer whenever the slider changes.
+        self.viewer._realtime_pacer = None
+
+    def sleep(self):
+        factor = self.viewer.realtime_factor
+        self.viewer_pacing_off()
+        if factor != self.factor:
+            self.factor = factor
+            self.rate = None if factor is None else Rate(factor / self.dt)
+        if self.rate is not None:
+            self.rate.sleep()
 
 
 def position_camera(env, follow):
@@ -74,6 +105,7 @@ def play(args):
     try:
         if manual:
             from robot_gym.utils.manual_control import KeyboardInput, scale_axes
+            from robot_gym.utils.deployment_history import limit_command
             # Capture the effective saved/runtime ranges before command ownership changes.
             limits = tuple(tuple(getattr(cfg.commands.ranges, name))
                            for name in ("lin_vel_x", "lin_vel_y", "ang_vel_yaw"))
@@ -81,8 +113,15 @@ def play(args):
             print(f"Manual limits [vx m/s, vy m/s, yaw rad/s]: {limits}", flush=True)
         env, _ = task_registry.make_env(args.task, args=args, env_cfg=cfg,
                                         initial_command=(0.0, 0.0, 0.0) if manual else None)
-        if (manual or patch) and not args.headless:
-            env.sim.viewer.realtime_factor = 1.0  # Reuse Genesis's physics-step pacing.
+        clock = None if args.headless else PolicyTickClock(env.sim.viewer, env.dt)
+        envelope = None
+        if manual and not getattr(args, "allow_untrained_commands", False):
+            envelope = getattr(env, "command_envelope", lambda: None)()
+            if envelope is not None:
+                print("Combined keyboard commands are scaled into the trained envelope "
+                      f"(single axes {envelope['single_axis_ranges']}, combined {envelope['mixed_ranges']}, "
+                      f"|vx|+|vy|+{envelope['yaw_lever_arm_m']:.3f}*|yaw| <= {envelope['mixed_wheel_budget_m_s']} m/s). "
+                      "Add --allow_untrained_commands to send them unchanged.", flush=True)
         configure_fixed_command(env, args)
         env.reset()
         if not args.headless:
@@ -108,20 +147,36 @@ def play(args):
             print(f"Exported policy: {output}", flush=True)
         with torch.no_grad():
             tick = 0
+            report_tick = 0
+            report_time = perf_counter()
+            last_command = (0.0, 0.0, 0.0)  # Manual play claims this command before reset.
             while steps is None or tick < steps:
                 if not args.headless and not env.sim.viewer.is_alive():
                     break
                 if keyboard is not None:
                     axes, quit_requested = keyboard.poll()
                     command = scale_axes(axes, keyboard.limits)
-                    env.set_fixed_command((0.0, 0.0, 0.0) if quit_requested else command)
+                    if envelope is not None:
+                        command = limit_command(command, envelope)
                     if quit_requested:
+                        env.set_fixed_command((0.0, 0.0, 0.0))
                         break
-                    # The setter rebuilds command features without advancing phase/history.
-                    obs = env.get_observations()
+                    if command != last_command:
+                        # Rebuild features only when the keyboard changes the command.
+                        env.set_fixed_command(command)
+                        obs = env.get_observations()
+                        last_command = command
                     keyboard.draw(command)
                 obs, _, _, _ = env.step(policy(obs).detach())
                 tick += 1
+                if clock is not None:
+                    clock.sleep()
+                    now = perf_counter()
+                    elapsed = now - report_time
+                    if elapsed >= 5:
+                        hz = (tick - report_tick) / elapsed
+                        print(f"Replay speed {hz * env.dt:.2f}x real time ({hz:.1f} policy ticks/s)", flush=True)
+                        report_time, report_tick = now, tick
     except KeyboardInterrupt:
         print("Replay interrupted.", flush=True)
     except gs.GenesisException as error:

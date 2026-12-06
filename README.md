@@ -114,6 +114,10 @@ python -m robot_gym.scripts.play --task go2w --load_run "$pretrained/go2w/go2w_l
 
 Click the small keyboard window to give it focus. You can combine movement keys.
 
+Viewer replay prints the measured simulation speed every five seconds. At `1.00x`, one simulated second takes one wall-clock second. Replay paces each complete policy tick, so inference, viewer updates and the physics steps share one time budget. The viewer's realtime slider still sets the target, and "Uncapped" turns pacing off. `--device cpu` runs physics and inference on the CPU. For a single small scene such as one Go2-W, this can be faster than CUDA.
+
+For runs that record a wheel budget (`mixed_wheel_budget_m_s`, recent Go2-W runs), manual play scales keyboard commands into the envelope sampled in training. A single axis may use its reserve range. Combined axes stay inside the core ranges and the wheel budget, scaled by one common factor so the direction and turn radius stay the same. The keyboard window shows the command actually sent. Add `--allow_untrained_commands` to send commands unchanged.
+
 - **W / S** — move forward or backward.
 - **A / D** — move left or right.
 - **Q / E** — turn left or right.

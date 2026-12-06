@@ -162,6 +162,8 @@ def update_cfg_from_args(env_cfg, cfg_train, args, *, replay=False):
 def get_args(*, play=False):
     parser = argparse.ArgumentParser(description="RL Policy")
     if play:
+        parser.add_argument("--allow_untrained_commands", action="store_true",
+                            help="Manual control: send combined commands outside the task's trained envelope unchanged")
         from robot_gym.utils.terrain import MILD_PATCHES
         parser.add_argument("--terrain", choices=("current", "plane"),
                             help="Override the saved training terrain for this replay")
@@ -198,7 +200,6 @@ def get_args(*, play=False):
         {"name": "--load_run", "type": str, "help": "Saved run directory for replay or explicit training resume; -1 selects the latest run"},
         {"name": "--checkpoint", "type": int, "help": "Saved model checkpoint number. If -1: will load the last checkpoint. Overrides config file if provided."},
         {"name": "--headless", "action": "store_true", "default": False, "help": "Force display off at all times"},
-        {"name": "--rl_device", "type": str, "default": "cuda:0", "help": "Device used by the RL algorithm, (cpu, cuda, cuda:0, cuda:1 etc..)"},
         {"name": "--num_envs", "type": int, "help": "Number of environments to create. Overrides config file if provided."},
         {"name": "--seed", "type": int, "help": "Random seed. Overrides config file if provided."},
         {"name": "--max_iterations", "type": int, "help": "Maximum number of training iterations. Overrides config file if provided."},
@@ -208,6 +209,9 @@ def get_args(*, play=False):
         param = param.copy()
         name = param.pop("name")
         parser.add_argument(name, **param)
+    # One device runs Genesis physics, PPO and inference. --rl_device is the historical name.
+    parser.add_argument("--device", "--rl_device", dest="device", default="cuda:0",
+                        help="Device for simulation, learning and inference: cpu or cuda")
 
     from robot_gym.utils.task_registry import task_registry
     selection = argparse.ArgumentParser(add_help=False)
@@ -231,13 +235,15 @@ def get_args(*, play=False):
     if not np.isfinite(args.training_seconds) or args.training_seconds <= 0:
         parser.error("--training_seconds must be finite and positive")
 
-    args.sim_device = args.rl_device
-
-    if ":" in args.rl_device:
-        args.sim_device_type, device_id = args.rl_device.split(":")
-        args.sim_device_id = int(device_id)
-    else:
-        args.sim_device_type = args.rl_device
-        args.sim_device_id = 0
+    device_type, separator, device_id = args.device.partition(":")
+    if device_type not in ("cpu", "cuda") or (separator and (device_type != "cuda" or not device_id.isdecimal())):
+        parser.error("--device must be cpu, cuda or cuda:<index>")
+    if device_type == "cuda" and int(device_id or 0) != 0:
+        # gs.init receives only the backend and uses torch's current CUDA device (0 here).
+        # Accepting cuda:1 would place PPO and physics on different GPUs.
+        parser.error("Select another GPU with CUDA_VISIBLE_DEVICES and pass --device cuda")
+    # Compatibility attributes for existing scripts and saved CLI manifests.
+    args.rl_device = args.sim_device = args.device
+    args.sim_device_type, args.sim_device_id = device_type, int(device_id or 0)
 
     return args

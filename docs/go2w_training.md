@@ -1,6 +1,34 @@
 # Go2-W locomotion
 
-The current task trains indoor standing takeover, stopping and corrective steps. The published 002 checkpoint (2197) contains the actor from 1999 and an estimator fitted during warmup, with zero subsequent actor PPO updates. The recorded hardware collapse used 001. Its roughly 0.30 rad hip servo error was target minus measured position. The post-stand templates use measured position minus the reference of each recording. The persistent loading seen with 002 was reproduced in simulation. [Published package](../ressources/pretrained/go2w/go2w_locomotion/README.md)
+The Go2-W task trains a wheeled quadruped to stand, drive, stop and recover from disturbances. The repository includes checkpoint 2197 from the earlier 002 release. Replay restores the configuration saved with the checkpoint. [Pretrained model and deployment contract](../ressources/pretrained/go2w/go2w_locomotion/README.md)
+
+## Leg drives, jitter and holding load
+
+Schemas 10 and 11 use Kp = 25 Nm/rad and Kd = 0.8 Nm·s/rad for the twelve position-controlled leg joints. The four velocity-controlled wheels use Kp = 0 and Kd = 1. The policy issues a target every 20 ms, held for four 5 ms physics steps. For Isaac or ROS, map the exported `nominal_kp` and `nominal_kd` by `joint_order` and check the active motor commands after takeover. Stand-up controllers can have separate gains.
+
+At a fixed position error, reducing Kp from 40 to 25 reduces proportional torque by 37.5%. The equilibrium error can grow if the stance still requires the same support torque. Compare mean torque, torque RMS and RMS about the mean to distinguish persistent loading from alternating corrections. Compare measured motor temperatures at similar initial temperature, payload and terrain. [Motor heating and RMS current](https://support.maxongroup.com/hc/en-us/articles/360004427413-On-the-heating-of-motors-in-hand-held-tools)
+
+| Joint family | Nominal reflected armature (kg·m²) | Training interval (kg·m²) |
+|---|---:|---:|
+| Hip abduction | 0.017 | 0.01445–0.01955 |
+| Thigh | 0.019 | 0.01615–0.02185 |
+| Calf | 0.036 | 0.03060–0.04140 |
+| Wheel | 0.010 | 0.00850–0.01150 |
+
+The leg values round the four-limb means from the IIT DLS Lab Go2 IsaacLab identification. Their measured robot, simulator, friction fit and distal mechanics limit transfer to this Go2-W. Unitree's Go2-W MuJoCo file provides a joint default of 0.01. The wheel value is a model prior. The ±15% band is an experimental choice, sampled independently per joint family and environment and held across resets. Armature models acceleration-dependent torque in the simulators. The motor command carries gains and targets. [IIT identified Go2 parameters](https://github.com/iit-DLSLab/sim2real-robot-identification/blob/main/robot_model/go2/isaaclab_identified_parameters.py) · [Unitree Go2-W model](https://github.com/unitreerobotics/unitree_mujoco/blob/main/unitree_robots/go2w/go2w.xml)
+
+Run the same composed actor in the recovery screen with `--velocity_source estimated`, one seed and three fresh output directories. Select `--screen_actuation saved`, then `leg_pd`, then `leg_pd_armature`. These settings vary only nominal actuation. The takeover record includes the first target minus the measured starting posture. Compare `phase_actuation` and `final_second_actuation` for repeated target changes (rad/s), largest target steps (rad), actual leg velocity and each hip's signed, total RMS and mean-removed RMS torque. Use the same command phase and inspect failures alongside the final window. The 50 Hz samples resolve policy-boundary motion. Faster motor oscillations require high-rate LowState data. The estimator screen also exercises saved sensor noise, a one-tick delay and two-tick holding.
+
+Add `--screen_sensor_stress` to repeat the recovery or rolling comparison with a saved estimator, the run's sensor noise, a one-tick sensor delay and two-tick sample holding. Compare each named case across profiles at the same seed. The two tire-friction cases share a physical reset and receive separate noise realizations in this condition.
+
+Schemas 10 and 11 support the optional `--quiet_stand_filter` on the combined actor and estimator in play, evaluation and export. Use the same flag in the estimator screen that provides the recorded export histories. At zero command, the model uses the last issued action to smooth small leg-target changes. Its upper bound on the instantaneous deviation from the raw target is 0.00975 rad. The effect fades with body rotation, tilt and the correction clock. A motion command passes through the raw targets immediately. Wheel targets pass through at every tick. The combined ONNX includes this operation and expects the previously issued action in its history.
+
+Record takeover, stand and driving with Unitree LowState and, when available, LowCmd. On the ROS laptop, source the Unitree messages and run the tool for each measured interval. It reports per-joint torque, temperature and reported velocity, plus the velocity derived from encoder positions at 50 Hz. Check sample gaps and the number of supported encoder intervals. LowCmd adds position-target tracking error and target slew.
+
+```sh
+python robot_gym/scripts/analyze_go2w_motors.py path/to/bag --start 15 --end 315 > stand.json
+python robot_gym/scripts/analyze_go2w_motors.py path/to/bag --start 315 --end 615 > drive.json
+```
 
 ## Inspect the terrain
 
@@ -18,19 +46,19 @@ The 60 × 20 m training field gives long commands room to finish. Resets vary XY
 
 ## Train and screen
 
-Use a fresh experiment name and output directory. Set `$parent` to the truth actor you want to improve. The released 002 checkpoint also works as a starting point. The pilot below runs 100 PPO updates, about 26.2 million transitions at 4096 environments. Intermediate checkpoints are saved every 25 iterations and the final checkpoint is 99.
+From the checkout root, use the bundled checkpoint or the path to your own compatible stage parent. This example trains for 100 PPO updates with 1,024 environments and 64 policy ticks per rollout. Checkpoints are saved every 25 iterations and at the final iteration.
 
 ```powershell
-$parent = Join-Path $pkg 'model_2197.pt'
-python -m robot_gym.scripts.train --task go2w --init_stage_from "$parent" --experiment_name go2w_corrective_truth --num_envs 4096 --max_iterations 100 --seed 1 --logger tensorboard --training_diagnostics --headless
-$truth = (Get-ChildItem logs/go2w_corrective_truth -Directory | Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName
+$parent = (Resolve-Path 'ressources/pretrained/go2w/go2w_locomotion/checkpoint/model_2197.pt').Path
+python -m robot_gym.scripts.train --task go2w --init_stage_from "$parent" --experiment_name go2w_motor_transfer_truth --num_envs 1024 --max_iterations 100 --seed 1 --logger tensorboard --headless
+$truth = (Get-ChildItem logs/go2w_motor_transfer_truth -Directory | Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName
 python -m robot_gym.scripts.evaluate --task go2w --eval_mode recovery_screen --load_run "$truth" --checkpoint 99 --comparison_checkpoint "$parent" --velocity_source truth --seed 1729 --headless --output evaluation/corrective_99
 python -m robot_gym.scripts.evaluate --task go2w --eval_mode rolling_transitions --load_run "$truth" --checkpoint 99 --comparison_checkpoint "$parent" --velocity_source truth --seed 1729 --headless --output evaluation/rolling_99
 ```
 
 Stage initialization transfers the actor, its normalizer and action standard deviations into the current contact model and clock. Native PPO trains the actor and a fresh critic with fresh Adam state and a shared fixed learning rate of 1e-4. Ordinary `--resume` restores the saved configuration and learning state. The paired truth screen uses identical physical starts and runs each actor with its own clock. To test an older run under the current wheel contact model, add `--screen_physics current` to the recovery screen.
 
-Read value loss, measured KL and action standard deviations together with the per-command rewards in `diagnostics.jsonl`. Watch falls, catch time outside disturbance windows, hip RMS/peaks and time above 10 Nm. Compare recovery occupancy and mean reward by command family. A sustained nonterminal return below −0.025 per tick warrants inspecting the fall incentive at γ = 0.995 and terminal cost −5. The threshold assumes a constant future reward. The matched screen measures actual unload/lift/reload events, braking distance, subsequent drift, recovery displacement, settling and high-friction behavior.
+Add `--training_diagnostics` to record value loss, measured KL, action standard deviations and per-command rewards in `diagnostics.jsonl`. Watch falls, catch time outside disturbance windows, hip RMS/peaks and time above 10 Nm. Compare recovery occupancy and mean reward by command family. A sustained nonterminal return below −0.025 per tick warrants inspecting the fall incentive at γ = 0.995 and terminal cost −5. The threshold assumes a constant future reward. The matched screen measures actual unload/lift/reload events, braking distance, subsequent drift, recovery displacement, settling and high-friction behavior.
 
 In each phase of `metrics.json`, `corrective_landings` counts steps that start from observed wheel support at zero command and improve the stepping hip. Its error must exceed 0.06 rad at stand entry and before lift-off, then stay at least 0.015 rad below both values for 0.20 s after recontact. Each confirmed step includes wheel clearance and horizontal base travel during the swing. Read these alongside the full stop path and final hip errors.
 
@@ -38,20 +66,35 @@ The rolling screen switches directly from lateral travel or yaw to longitudinal 
 
 ## Refit the estimator
 
-After selecting a truth actor, freeze it and fit the history estimator on its rollout states using clean body-frame simulator velocity. The example uses checkpoint 99. Its output run has its own checkpoint numbering.
+Select an actor from the preceding comparisons, then fit the estimator with the actor frozen and clean simulated body velocity as the training target. The example uses checkpoint 50. Estimator runs have their own checkpoint numbering.
 
 ```powershell
-python -m robot_gym.scripts.train --task go2w --resume --load_run "$truth" --checkpoint 99 --estimator_init --estimator_stage warmup --experiment_name go2w_indoor_estimator --max_iterations 100 --training_seconds 7200 --seed 2 --logger tensorboard --headless
-$pair = (Get-ChildItem logs/go2w_indoor_estimator -Directory | Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName
+python -m robot_gym.scripts.train --task go2w --resume --load_run "$truth" --checkpoint 50 --estimator_init --estimator_stage warmup --experiment_name go2w_motor_transfer_estimator --num_envs 1024 --max_iterations 100 --seed 2 --logger tensorboard --headless
+$pair = (Get-ChildItem logs/go2w_motor_transfer_estimator -Directory | Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName
 python -m robot_gym.scripts.evaluate --task go2w --eval_mode recovery_screen --load_run "$pair" --checkpoint -1 --seed 1729 --headless --output evaluation/indoor_pair
-python -m robot_gym.scripts.evaluate --task go2w --estimator_screen --load_run "$pair" --checkpoint -1 --comparison_checkpoint "$truth/model_99.pt" --headless --output evaluation/indoor_estimator
+python -m robot_gym.scripts.evaluate --task go2w --estimator_screen --load_run "$pair" --checkpoint -1 --comparison_checkpoint "$truth/model_50.pt" --headless --output evaluation/indoor_estimator
 ```
 
 The recovery screen runs matched truth and estimated inputs for a saved pair. Compare settling, independent corrective steps, falls and stop paths along with velocity RMS and bias. [Portable export](velocity_estimator.md#compare-and-export)
 
 ## Training assumptions
 
-- The actor uses 58 inputs and 16 actions at 50 Hz. The PD gains, joint order and reference pose match 002. The last two slots encode a command-only clock through schema 7. Schema 8 adds hip correction at zero command. Schema 9 also permits correction while rolling forward or backward. Deployment must use the exported clock mode before normalizing the frame or updating estimator history. The 74-input critic receives clean proprioception, the actor's clock, seven straight-motion features and nine recovery features.
+Schema 11 varies the action-rate and leg-effort costs with the correction and catch state. The estimator can train with a mixture of nominal and delayed sensor histories. The optional stand filter is applied at estimated inference and export.
+
+| Cost coefficient before multiplying by the 20 ms policy tick | Schema 9 | Schema 10 | Schema 11 |
+|---|---:|---:|---:|
+| Squared change of the 12 normalized leg actions during ordinary commanded motion | 0.01 | 0.02 | 0.02 |
+| Same change in quiet standing | 0.01 | 0.06 | 0.12 |
+| Same change at full posture-correction or catch activation | 0.01 | 0.02 | 0.002 |
+| Additional squared hip torque in quiet standing, per Nm² | 0 | 0.003 | 0.003 |
+| Additional squared hip torque at zero command during full correction or catch | 0 | 0.003 | 0 |
+
+Schema 11 also fades the normalized leg-effort cost to 10% at full correction or catch. The wheel-effort cost retains its weight. The existing bounded correction clock and catch-relief state supply the interpolation. When their activation ends, sustained hip load again incurs the full standing cost even if a hip is still displaced. These coefficients shape the training return. Position targets, motor gains, and effort limits have separate physical units.
+
+The recovery screen records signed and RMS hip torque 1–3 s after the last complete physical step in each zero-command phase. A step needs measured unloading, clearance and reloading. A phase with no observed step or incomplete follow-up is labeled explicitly. The final five seconds of the long handover fixtures also cover trials where the robot settles without a step. Keep real joint temperature in the hardware comparison.
+
+- The actor uses 58 inputs and 16 actions at 50 Hz. The joint order, action scales and reference pose match the preceding stage. The last two slots encode a command-only clock through schema 7. Schema 8 adds hip correction at zero command. Schemas 9–11 also permit correction while rolling forward or backward. Deployment must use the exported clock mode before normalizing the frame or updating estimator history. The 74-input critic receives clean proprioception, the actor's clock, seven straight-motion features and nine recovery features.
+- Position action scales remain 0.30/0.35/0.40 rad for hip/thigh/calf, preserving the trained target range for catching and lateral travel.
 - Reset poses mix 50% nominal stance, 40% measured handover residuals and 10% unilateral hip stress. Additional physical variation is ±0.025 rad on the legs and ±0.05 rad/s at the joints. The selected stress hip retains its 0.20–0.30 rad offset. Wheel friction spans 0.6–1.4.
 - The truth actor receives an episode bias bounded by ±[0.032, 0.023, 0.032] m/s and a per-tick residual bounded by ±[0.015, 0.008, 0.008] m/s. Their combined axis bounds are ±[0.047, 0.031, 0.040] m/s, sized against the total errors in the published estimator screen. The division into persistent and short-term uncertainty is a training assumption. The gyro, gravity and encoders use the synchronized quiet trace plus the documented moving-encoder assumption. Measurements are cached at the policy boundary. [Sensor provenance](../ressources/robots/go2w/README.md#quiet-sensor-recording)
 - Wheel contact uses the elliptic friction cone, impedance ratio 100 and zero no-slip iterations. When lateral and yaw commands are within their gait deadbands (0.01 m/s and 0.10 rad/s), the largest measured hip-reference error ramps the clock from zero at 0.045 rad to full at 0.075 rad. The correction gets two cycles and can finish an active swing. Commanded lateral/yaw stepping or half a cycle below the lower hip threshold re-arms it. Switching between forward, reverse and stand preserves the budget.
@@ -59,6 +102,8 @@ The recovery screen runs matched truth and estimated inputs for a saved pair. Co
 - Each hip contributes to the stand pose cost, with extra weight on the largest error and a terrain allowance used only for scoring. Body tilt above 0.18 rad or roll/pitch rate above 1.2 rad/s can trigger an emergency catch on any command. Release requires 0.2 s below 0.13 rad and 0.7 rad/s. Relief lasts 0.8 s and fades by 1.6 s. During relief, the phase cost approaches the cost of staying planted during the requested swing, giving the actor freedom to place a catching foot. Loaded lateral tire travel, actual wheel speed at rest and peak hip effort remain costly.
 - Pushes arrive every 5–10 s and last 0.10–0.20 s. The three force ranges of 20–50, 50–100 and 100–150 N receive 60%, 25% and 15% of events. In matched plane tests, actor 598 with estimator 750 recovered from 60 N without a measured landing. Temporarily holding its leg targets caused falls under mirrored lateral 150 N pushes both at rest and while rolling. The trained policy kept its balance in all four cases with active legs.
 - Measured and asymmetric starts receive a 5–8 s stand command. Releases from motion use the same range and may receive a longer navigation hold. The sampler draws sustained stepping segments of 3–6 s and can also draw long holds for pure yaw. The longitudinal tracking reward uses an absolute exponential with a 0.02 m/s precision scale. At 0.008 m/s error it loses 0.083 reward units per second, including the broad tracking penalty. The same formula applies during straight travel. Evaluate braking, corrective motion and the final second of stand separately.
-- Reserve samples expand one axis at a time to vx [−1.0, 1.5], vy ±0.6 m/s or yaw ±1.5 rad/s. Mixed commands respect wheel headroom. The screen also probes combinations beyond the training envelope.
+- Reserve samples expand one axis at a time to vx [−1.0, 1.5], vy ±0.6 m/s or yaw ±1.5 rad/s. Combined commands stay inside the core ranges (vx [−0.3, 1.0] m/s, vy ±0.3 m/s, yaw ±1.0 rad/s). They are then scaled until |vx| + |vy| + 0.19 m·|yaw| ≤ 1.30 m/s, which leaves headroom below the 1.65 m/s wheel speed limit (18 rad/s × 0.0917 m). The screen also probes combinations beyond the training envelope.
+- A per-axis box clip does not keep commands inside this envelope. The full-stick corner (1.0, 0.3, 1.0) needs 1.15× the wheel budget. Raised manual limits allow (1.5, 0.5, ±1.5). Exports of runs with a wheel budget list the envelope under `command_envelope.trained`. Apply `deployment_history.limit_command` after joystick or navigation scaling. It scales all axes by one factor, so the direction and turn radius stay the same. Manual play applies it by default.
+- For controllers with only per-axis limits, choose a box inside the mixed envelope. For example, vx [−0.30, 0.85] m/s, vy ±0.25 m/s and yaw ±1.00 rad/s give a maximum combined demand of 1.29 m/s. Such a box also limits single-axis commands.
 
 Current software keeps nominal replay, recovery and estimator screening. The development-only yaw, scrubbing, reference and continuation workflows, their CLI and historical evidence are available together at [revision 2a919f8](https://github.com/liambansbach/legged-robot_rl_genesis/tree/2a919f8e804d1725cf0c546599694e9a67047831).
