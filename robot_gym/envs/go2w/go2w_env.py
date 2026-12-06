@@ -153,6 +153,11 @@ class Go2WEnv(LeggedRobot):
     def configure_evaluation(cfg, args):
         cfg.phase_guidance["randomize_reset"] = False
         cfg.control.armature_override = None
+        cfg.control.quiet_stand_filter = getattr(args, "quiet_stand_filter", False)
+        if cfg.control.quiet_stand_filter and (cfg.config_version < 10 or not cfg.velocity_estimator):
+            raise ValueError("Quiet-stand filtering requires a schema-10 actor and velocity estimator")
+        if cfg.control.quiet_stand_filter and getattr(args, "velocity_source", None) == "truth":
+            raise ValueError("Quiet-stand filtering applies to the estimated policy")
         if getattr(cfg.init_state, "stand_reset", None) and getattr(args, "eval_mode", None) not in (
             "recovery_screen", "rolling_transitions"
         ):
@@ -236,6 +241,28 @@ class Go2WEnv(LeggedRobot):
             "runtime_armature_min_max_kg_m2": [float(self.armature_samples.min()), float(self.armature_samples.max())],
         }
 
+    def command_envelope(self):
+        """Body commands covered by navigation_commands(); None if the run predates the wheel budget.
+
+        Single axes may reach the reserve ranges. Combined axes stay inside the required
+        ranges and the wheel budget. See deployment_history.limit_command.
+        """
+        sampling = self.cfg.commands.sampling
+        if sampling.get('mixed_wheel_budget_m_s') is None:
+            return None
+        names = ('lin_vel_x', 'lin_vel_y', 'ang_vel_yaw')
+        return dict(single_axis_ranges=[list(sampling['reserve_ranges'][n]) for n in names],
+                    mixed_ranges=[list(getattr(self.cfg.commands.ranges, n)) for n in names],
+                    mixed_wheel_budget_m_s=sampling['mixed_wheel_budget_m_s'],
+                    yaw_lever_arm_m=sampling['wheel_half_track_m'],
+                    units=['m/s', 'm/s', 'rad/s'])
+
+    def wrap_estimated_policy(self, model):
+        if not getattr(self.cfg.control, "quiet_stand_filter", False):
+            return model
+        from .deployment import QuietStandPolicy
+        return QuietStandPolicy(model, self.joint_names, self.cfg.control.action_scale)
+
     def export_metadata(self):
         from .deployment import transfer_contract
         metadata = {"observation_order": ["body_linear_velocity", "body_angular_velocity",
@@ -243,6 +270,9 @@ class Go2WEnv(LeggedRobot):
                     "joint_velocity", "previous_clipped_action"]}
         if self.cfg.control.armature is not None:
             metadata.update(transfer_contract(self))
+        if getattr(self.cfg.control, "quiet_stand_filter", False):
+            from .deployment import QUIET_STAND_FILTER
+            metadata["quiet_stand_filter"] = dict(QUIET_STAND_FILTER)
         metadata["wheel_velocity_target_limit"] = self.cfg.control.wheel_velocity_target_limit
         metadata["observation_order"] += ["phase_sin", "phase_cos"]
         metadata.update(
@@ -305,6 +335,11 @@ class Go2WEnv(LeggedRobot):
             'navigation_handoff_yaw_rad_s': [-1.25, 1.25],
             'reserve_yaw_rad_s': sampling['reserve_ranges']['ang_vel_yaw'],
             'status': 'Required yaw +/-1.0 differs from navigation +/-1.25. Reserve draws do not establish a tested envelope; see matched screen.'}
+        trained = self.command_envelope()
+        if trained is not None:
+            metadata['command_envelope']['trained'] = dict(
+                trained, limiter='deployment_history.limit_command(command, trained)',
+                note='Apply after joystick or navigation scaling. A per-axis box alone admits combined commands never sampled in training.')
         metadata['hardware_mapping'] = ('Policy order interleaves each wheel; the SDK example groups 12 legs then 4 wheels. '
                                         'Deployment integration must verify motor permutation.')
         metadata['action_semantics'] = ('Bounded dimensionless actions become P-leg position targets and V-wheel speed targets, '
@@ -1235,13 +1270,32 @@ class Go2WEnv(LeggedRobot):
     def _reward_normalized_effort(self):
         # Clipped instantaneous P/V control effort; an effort surrogate, not measured mechanical energy.
         effort = (self.torques / self.torque_limits).square()
+        if self.cfg.config_version >= 11:
+            legs = effort[:, self.leg_action_indices].mean(dim=1) + effort[:, self.hip_indices].amax(dim=1)
+            return self._leg_motion_cost_fraction() * legs + effort[:, self.wheel_action_indices].mean(dim=1)
         cost = effort[:, self.leg_action_indices].mean(dim=1) + effort[:, self.wheel_action_indices].mean(dim=1)
         if hasattr(self, 'hip_indices'):
             cost += effort[:, self.hip_indices].amax(dim=1)
         return cost
 
     def _reward_leg_action_rate(self):
-        return (self.actions - self.last_actions)[:, self.leg_action_indices].square().sum(dim=1)
+        cost = (self.actions - self.last_actions)[:, self.leg_action_indices].square().sum(dim=1)
+        if self.cfg.config_version >= 10:
+            quiet = self._stand_mask() * (1. - self._posture_motion())
+            base = self._leg_motion_cost_fraction() if self.cfg.config_version >= 11 else 1.
+            cost *= base + (self.cfg.rewards.quiet_stand_rate_multiplier - 1.) * quiet
+        return cost
+
+    def _leg_motion_cost_fraction(self):
+        return 1. - (1. - self.cfg.rewards.recovery['free_joint_fraction']) * self._posture_motion()
+
+    def _reward_stand_hip_effort(self):
+        # A sustained load on just one abduction motor also incurs a cost.
+        squared = self.torques[:, self.hip_indices].square()
+        weight = self._stand_mask()
+        if self.cfg.config_version >= 11:
+            weight = weight * (1. - self._posture_motion())
+        return weight * .5 * (squared.mean(dim=1) + squared.amax(dim=1))
 
     def _reward_wheel_action_rate(self):
         return (self.actions - self.last_actions)[:, self.wheel_action_indices].square().sum(dim=1)

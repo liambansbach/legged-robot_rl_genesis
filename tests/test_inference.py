@@ -16,6 +16,54 @@ import numpy as np
 
 
 class InferenceTests(unittest.TestCase):
+    def test_post_landing_load_uses_the_last_complete_step_and_full_followup(self):
+        from robot_gym.envs.go2w.evaluation.recovery import post_landing_hip_load
+        torques = np.zeros((250, 4))
+        torques[100:200, 1] = -3.
+        event = dict(wheel='FL', first=20, last=30, step=True, censored=False, zero_command=True)
+        events = [event, dict(event, wheel='RL', first=40, last=50)]
+        measured = post_landing_hip_load(events, torques, .02, 0, 250)
+        self.assertEqual(measured['wheels'], ['RL'])
+        self.assertEqual(measured['hip_rms_nm'], [0., 3., 0., 0.])
+        self.assertEqual(measured['hip_mean_nm'][1], -3.)
+        self.assertEqual(post_landing_hip_load(events, torques, .02, 0, 190)['status'], 'incomplete')
+        self.assertEqual(post_landing_hip_load(events, torques, .02, 60, 250)['status'], 'no_observed_step')
+        other_wheel_in_air = dict(event, wheel='FR', first=45, last=249, step=False, censored=True)
+        self.assertEqual(post_landing_hip_load(events + [other_wheel_in_air], torques, .02, 0, 250)['status'], 'incomplete')
+
+    def test_quiet_stand_filter_bounds_physical_lag_and_passes_through_catches_and_wheels(self):
+        from robot_gym.envs.go2w.deployment import QuietStandPolicy
+        from robot_gym.envs.go2w.go2w_config import GO2WCfg
+
+        class RecordedTarget(torch.nn.Module):
+            def forward(self, history):
+                return history[:, 0, 37:53], history[:, 0, :3]
+
+        cfg = GO2WCfg()
+        names = cfg.asset.joint_names
+        model = QuietStandPolicy(RecordedTarget(), names, cfg.control.action_scale)
+        history = torch.zeros(8, 5, 55)
+        history[:, :, 5] = -1.
+        history[:, 0, 37:53] = .8
+        history[0, -1, 37:53] = .79
+        history[2, -1, 0] = .42  # catch
+        history[3, -1, 3] = .2  # tilted
+        history[4, -1, 7] = .001  # an issued lateral command
+        history[5, -1, -1] = .5  # active posture correction
+        history[6, -1, 37:53] = .8  # equilibrium
+        history[7, -1, 5] = 1.  # inverted
+        actual, velocity = model(history)
+        scales = torch.tensor([cfg.control.action_scale[n] for n in names])
+        legs = [j for j, n in enumerate(names) if not n.endswith('_foot_joint')]
+        wheels = [j for j, n in enumerate(names) if n.endswith('_foot_joint')]
+        ref = history[:, 0, 37:53]
+        torch.testing.assert_close(actual[0, legs], ref[0, legs] - .65*.01)
+        torch.testing.assert_close((ref[1, legs] - actual[1, legs])*scales[legs],
+                                   torch.full((len(legs),), .65*.015))
+        torch.testing.assert_close(actual[2:], ref[2:])
+        torch.testing.assert_close(actual[:, wheels], ref[:, wheels])
+        torch.testing.assert_close(velocity, history[:, 0, :3])
+
     def test_body_world_and_spin_invariant_axles(self):
         base = Rotation.from_euler("xyz", [.12, -.18, -.3])
         q = torch.tensor(base.as_quat()[[3, 0, 1, 2]])
@@ -186,12 +234,25 @@ class InferenceTests(unittest.TestCase):
         cfg = SimpleNamespace(config_version=6, phase_observation_mode='command_demand',
                               sim=SimpleNamespace(friction_cone='pyramidal'), terrain=SimpleNamespace(),
                               env=SimpleNamespace())
-        configure_screen(cfg, SimpleNamespace(num_envs=None, screen_physics='saved'))
+        configure_screen(cfg, SimpleNamespace(num_envs=None, screen_physics='saved', screen_actuation='saved'))
         self.assertEqual(cfg.sim.friction_cone, 'pyramidal')
         self.assertFalse(hasattr(cfg.sim, 'impratio'))
-        configure_screen(cfg, SimpleNamespace(num_envs=None, screen_physics='current'))
+        configure_screen(cfg, SimpleNamespace(num_envs=None, screen_physics='current', screen_actuation='saved'))
         self.assertEqual((cfg.sim.friction_cone, cfg.sim.impratio), ('elliptic', 100.))
         self.assertEqual((cfg.config_version, cfg.phase_observation_mode), (6, 'command_demand'))
+
+    def test_actuation_window_separates_holding_torque_and_alternating_targets(self):
+        from robot_gym.envs.go2w.evaluation.recovery import actuator_window
+        target = np.array([-.01, .01, -.01, .01])[:, None]
+        torque = np.array([[5., -2.], [5., 2.], [5., -2.], [5., 2.]])
+        a = actuator_window(target, np.zeros_like(target), torque, .02)
+        np.testing.assert_allclose(a['leg_target_slew_rms_rad_s'], [1.])
+        np.testing.assert_allclose(a['leg_target_second_difference_rms_rad'], [.04])
+        np.testing.assert_allclose(a['hip_rms_nm'], [5., 2.])
+        np.testing.assert_allclose(a['hip_ripple_rms_nm'], [0., 2.])
+        a = actuator_window(target[:1], target[:1], torque[:1], .02)
+        self.assertIsNone(a['leg_target_slew_rms_rad_s'])
+        self.assertIsNone(a['leg_target_second_difference_rms_rad'])
 
     def test_recovery_screen_counts_cross_segment_steps_and_censors_a_fall(self):
         from robot_gym.envs.go2w.evaluation.recovery import case_metrics
@@ -231,6 +292,7 @@ class InferenceTests(unittest.TestCase):
         data['failure'][-1] = data['fallen'][-1] = 1
         limits = dict(hip_exit_rad=.06, tilt_exit_rad=.13, rate_exit_rad_s=.35)
         env = SimpleNamespace(hip_indices=[0, 4, 8, 12], wheel_action_indices=[3, 7, 11, 15],
+                              leg_action_indices=[i for i in range(16) if i % 4 != 3],
                               default_dof_pos=torch.zeros(1, 16), action_scale=torch.ones(1, 16), dt=.02,
                               cfg=SimpleNamespace(rewards=SimpleNamespace(recovery=limits)))
         result = case_metrics(data, env, 0, dict(q=np.zeros((1, 16)), pos=np.zeros((1, 3))))

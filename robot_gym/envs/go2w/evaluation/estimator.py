@@ -171,7 +171,8 @@ def evaluate_estimator(args):
         conditions=['nominal', 'saved observation noise + 20 ms sensor delay + 40 ms sample holding + 30 N stop push'],
         checkpoint=str(checkpoint), checkpoint_sha256=sha256(checkpoint),
         source_config=args.resolved_config_path, source_config_sha256=sha256(args.resolved_config_path))
-    declaration.update(panel='pilot',
+    filtered = getattr(args, 'quiet_stand_filter', False)
+    declaration.update(panel='pilot', quiet_stand_filter=filtered,
         stop_definitions='component RMS = sqrt(mean(v_xy**2)); planar-speed RMS = sqrt(mean(vx**2+vy**2)); final windows are last 1 s',
         settling='planar <=.02 m/s and abs(body yaw rate)<=.03 rad/s continuously to window end for >=.25 s; diagnostic only',
         noise_assumptions=('Measured quiet residual blocks, gyro session bias, encoder speed offsets and bounded moving uncertainty.'
@@ -301,6 +302,7 @@ def evaluate_estimator(args):
                 # Keep temporal arrays for analysis; flat history alone is a portable export input.
                 histories = arrays.pop('histories')
                 np.savez_compressed(out / f'{name}.npz', histories=histories.reshape(-1, *histories.shape[2:]),
+                                    quiet_stand_filter=filtered and source == 'estimated',
                                     clock_mode=mode, posture_gate_rad=thresholds or [], **arrays)
                 print(f"Completed {name}: {len(histories)} ticks x {n} held-out episodes", flush=True)
             report['comparisons'][condition] = compare(list(report['results'][f'{condition}_truth'].values()),

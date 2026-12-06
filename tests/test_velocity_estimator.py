@@ -50,6 +50,44 @@ def algorithm(stage='warmup'):
 
 
 class VelocityEstimatorTests(unittest.TestCase):
+    def test_training_timing_profiles_hold_sensors_and_keep_controller_fields_live(self):
+        torch.manual_seed(19)
+        cfg = dict(default_config(), training_stress_fraction=.5)
+        spec = dict(feature_indices=[0, 1], live_feature_indices=[1])
+        sampler = SensorHistory(64, spec, cfg, 'cpu', training=True)
+        replay = SensorHistory(64, spec, cfg, 'cpu')
+        for tick in range(4):
+            obs = torch.full((64, 2), float(tick))
+            seen = sampler.observe(obs, None, tick)
+            torch.testing.assert_close(replay.observe(obs, None, tick), obs)
+            stale = sampler.stressed.clone()
+            self.assertTrue(stale.any() and (~stale).any())
+            expected = (0., 0., 0., 2.)[tick]
+            torch.testing.assert_close(seen[stale, 0], torch.full_like(seen[stale, 0], expected))
+            torch.testing.assert_close(seen[~stale, 0], obs[~stale, 0])
+            torch.testing.assert_close(seen[:, 1], obs[:, 1])
+            sampler.observe(obs, None, tick)
+            torch.testing.assert_close(stale, sampler.stressed)
+        stored = sampler.history[1:].clone()
+        sampler.reset(torch.tensor([0]))
+        sampler.observe(torch.full((64, 2), 4.), None, 3)
+        torch.testing.assert_close(sampler.history[1:, :, 0], stored[:, :, 0])
+        torch.testing.assert_close(sampler.history[0], torch.full_like(sampler.history[0], 4.))
+
+    def test_nominal_inference_disables_training_sensor_stress(self):
+        from robot_gym.utils.replay import configure_nominal
+        cfg = GO2WCfg()
+        cfg.velocity_estimator = dict(default_config(), training_stress_fraction=.5)
+        self.assertFalse(cfg.env.play_mode)
+        configure_nominal(cfg, SimpleNamespace(task='go2w'))
+        # LeggedRobot builds SensorHistory with training=not play_mode. Nominal evaluate.py
+        # used to leave play_mode unset and stressed half of its estimated-policy episodes.
+        history = SensorHistory(8, dict(feature_indices=[0], live_feature_indices=[]), cfg.velocity_estimator,
+                                'cpu', training=not cfg.env.play_mode)
+        self.assertIsNone(history.stressed)
+        # The saved/exported estimator configuration is left unchanged.
+        self.assertEqual(cfg.velocity_estimator['training_stress_fraction'], .5)
+
     @classmethod
     def setUpClass(cls):
         torch.set_num_threads(2)

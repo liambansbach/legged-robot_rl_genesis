@@ -19,6 +19,8 @@ from robot_gym.utils.diagnostics import write_json
 def train(args):
     if getattr(args, 'velocity_source', None) is not None:
         raise ValueError("--velocity_source is replay-only; training inputs are selected by --estimator_stage")
+    if getattr(args, 'quiet_stand_filter', False):
+        raise ValueError("--quiet_stand_filter is a deployment option for play, evaluation and export")
     started = perf_counter()
     cfg, training = task_registry.get_cfgs(args.task)
     cfg, training = update_cfg_from_args(cfg, training, args)

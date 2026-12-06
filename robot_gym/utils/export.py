@@ -66,6 +66,9 @@ def export_policy(runner, env, path, onnx=False, parity_histories=None):
         if parity_histories is None:
             raise ValueError("Combined ONNX export requires --parity_histories from the estimator screen")
         with np.load(parity_histories, allow_pickle=False) as recording:
+            filtered = bool(task_metadata.get('quiet_stand_filter'))
+            if bool(recording.get('quiet_stand_filter', False)) != filtered:
+                raise ValueError("Parity histories must use the exported policy's quiet-stand filter setting")
             phase = task_metadata.get('phase', {})
             mode = phase.get('observation_mode')
             if mode and ('clock_mode' in recording or 'posture_gate_rad' in phase):
@@ -74,6 +77,8 @@ def export_policy(runner, env, path, onnx=False, parity_histories=None):
                         np.asarray(phase.get('posture_gate_rad', []), dtype=np.float32))):
                     raise ValueError("Parity histories must use the exported policy's clock mode and hip thresholds")
                 tagged_clock = dict(clock_mode=mode, posture_gate_rad=phase.get('posture_gate_rad', []))
+            if filtered:
+                tagged_clock['quiet_stand_filter'] = True
     path.mkdir(parents=True, exist_ok=True)
     actor = runner.alg.get_policy().as_jit().cpu().eval()
     policy = BoundedPolicy(
@@ -121,7 +126,8 @@ def export_policy(runner, env, path, onnx=False, parity_histories=None):
         source_config = Path(source_path)
         contract['source_config_sha256'] = hashlib.sha256(source_config.read_bytes()).hexdigest()
         shutil.copyfile(source_config, path / 'training_config.yaml')
-    if enabled(env.cfg) or 'posture_gate_rad' in task_metadata.get('phase', {}):
+    if (enabled(env.cfg) or 'posture_gate_rad' in task_metadata.get('phase', {})
+            or 'trained' in task_metadata.get('command_envelope', {})):  # Ships limit_command.
         shutil.copyfile(Path(__file__).with_name('deployment_history.py'), path / 'deployment_history.py')
     if enabled(env.cfg):
         from robot_gym.utils.helpers import class_to_dict
@@ -186,7 +192,9 @@ def export_policy(runner, env, path, onnx=False, parity_histories=None):
             if screen.exists():
                 summary = json.loads(screen.read_text(encoding='utf-8'))
                 checkpoint_hash = hashlib.sha256(Path(runner.checkpoint_path).read_bytes()).hexdigest()
-                if summary.get('definition', {}).get('checkpoint_sha256') == checkpoint_hash:
+                definition = summary.get('definition', {})
+                if (definition.get('checkpoint_sha256') == checkpoint_hash and
+                        bool(definition.get('quiet_stand_filter')) == bool(contract.get('quiet_stand_filter'))):
                     contract['simulation_screen'] = {key: summary[key] for key in
                         ('definition', 'comparisons', 'passed', 'qualification') if key in summary}
                     contract['simulation_screen']['metrics_sha256'] = hashlib.sha256(screen.read_bytes()).hexdigest()

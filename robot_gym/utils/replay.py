@@ -4,6 +4,9 @@ from robot_gym.utils.task_registry import task_registry
 
 
 def configure_nominal(cfg, args):
+    # Inference only: no reward terms and no training-only estimator sensor stress
+    # (training_stress_fraction). Explicit stress screens add their own sensor faults.
+    cfg.env.play_mode = True
     cfg.noise.add_noise = False
     cfg.terrain.curriculum = cfg.commands.curriculum = False
     cfg.sim.performance_mode = False

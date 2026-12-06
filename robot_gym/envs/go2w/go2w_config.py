@@ -22,6 +22,9 @@ SIDES = ("FL", "FR", "RL", "RR")
 JOINT_REFERENCE = {"hip": 0.0, "thigh": 0.70, "calf": -1.40, "foot": 0.0}
 LEG_JOINTS = [f"{side}_{joint}_joint" for side in SIDES for joint in JOINT_REFERENCE if joint != "foot"]
 WHEEL_JOINTS = [f"{side}_foot_joint" for side in SIDES]
+# Rounded bilateral Go2 SysID family means (IIT DLS Lab, IsaacLab fit).
+# The wheel has only a Go2-W model prior. See docs/go2w_training.md.
+JOINT_ARMATURE = {"hip": .017, "thigh": .019, "calf": .036, "foot": .010}
 MEASURED_URDF = "go2w_measured_ed8dc93.urdf"
 MEASURED_SHA256 = "d298cc7bf4894e869840bdab9ac60f09548d998444018e61854636cff46b1d8c"
 SPAWN_CLEARANCE = 0.003  # Reset clearance, never added to the reward height.
@@ -90,7 +93,7 @@ class GO2WCfg(BaseConfig):
         self.rewards.phase_objective["wheel_thigh_dx_reference_m"] = list(dx)
         self.commands.sampling["wheel_half_track_m"] = (centers[0][1] - centers[1][1]) / 2
 
-    config_version = 9
+    config_version = 11
     physics_state_version = 3
     seed = 1
     training_resume = None
@@ -188,16 +191,16 @@ class GO2WCfg(BaseConfig):
         # Fixed reference offsets for P legs; velocity targets for V wheels.
         action_scale = {**{name: {"hip": .30, "thigh": .35, "calf": .40}[name.split("_")[1]]
                                      for name in LEG_JOINTS}, **dict.fromkeys(WHEEL_JOINTS, 18.0)}
-        armature = dict.fromkeys(LEG_JOINTS + WHEEL_JOINTS, .01)
+        armature = {name: JOINT_ARMATURE[name.split("_")[1]] for name in LEG_JOINTS + WHEEL_JOINTS}
         armature_override = None
         control_type = {**dict.fromkeys(LEG_JOINTS, "P"), **dict.fromkeys(WHEEL_JOINTS, "V")}
-        damping = dict.fromkeys(LEG_JOINTS + WHEEL_JOINTS, 1.0)
+        damping = {**dict.fromkeys(LEG_JOINTS, .8), **dict.fromkeys(WHEEL_JOINTS, 1.0)}
         decimation = 4
         dof_vel_limits = {name: 20.07 if "calf" in name else 30.1 for name in LEG_JOINTS + WHEEL_JOINTS}
         passive_damping = 0.0
         passive_frictionloss = 0.0
         passive_stiffness = 0.0
-        stiffness = {**dict.fromkeys(LEG_JOINTS, 40.0), **dict.fromkeys(WHEEL_JOINTS, 0.0)}
+        stiffness = {**dict.fromkeys(LEG_JOINTS, 25.0), **dict.fromkeys(WHEEL_JOINTS, 0.0)}
         wheel_velocity_target_limit = 20.0
 
     class asset:
@@ -218,8 +221,8 @@ class GO2WCfg(BaseConfig):
     class domain_rand:
         action_delay_steps_range = [0, 2]
         added_mass_range = [-0.5, 1.5]
-        armature_groups = [LEG_JOINTS.copy(), WHEEL_JOINTS.copy()]
-        armature_range = [0.005, 0.02]
+        armature_groups = [[f"{side}_{joint}_joint" for side in SIDES] for joint in JOINT_ARMATURE]
+        armature_range = [[.85 * value, 1.15 * value] for value in JOINT_ARMATURE.values()]
         com_shift_range = [-0.015, 0.015]
         friction_links = ['FL_foot', 'FR_foot', 'RL_foot', 'RR_foot']
         friction_range = [0.6, 1.4]
@@ -253,6 +256,7 @@ class GO2WCfg(BaseConfig):
             'beta': [0.25, 0.25, 0.25],
         }
         contact_force_threshold = 8.0
+        quiet_stand_rate_multiplier = 6.0
         scrub_speed_scale_m_s = .08
         discrete_reward_names = ['termination']
         only_positive_rewards = False
@@ -285,8 +289,9 @@ class GO2WCfg(BaseConfig):
             dof_pos_limits = -2.0
             insufficient_support = -0.5
             lateral_wheel_scrub = -0.2
-            leg_action_rate = -0.01
+            leg_action_rate = -0.02
             normalized_effort = -0.03
+            stand_hip_effort = -0.003  # Per Nm² of hip holding effort at zero command.
             orientation = -4.0
             phase_clearance = -2.0
             phase_support = -0.5
@@ -405,11 +410,17 @@ class GO2WCfgPPO(LeggedRobotCfgPPO):
 
 
 def add_arguments(parser):
+    parser.add_argument("--quiet_stand_filter", action="store_true",
+                        help="Play/evaluate/export a full Go2-W pair with bounded leg-target smoothing at rest")
     parser.add_argument("--init_stage_from", metavar="CHECKPOINT.pt",
                         help="Start truth PPO with the saved actor and normalizer, a fresh critic and Adam")
     parser.add_argument("--eval_mode", choices=("nominal", "recovery_screen", "rolling_transitions"), default="nominal")
     parser.add_argument("--screen_physics", choices=("saved", "current"), default="saved",
                         help="Wheel contact model for the recovery screen; saved uses the selected run")
+    parser.add_argument("--screen_actuation", choices=("saved", "leg_pd", "leg_pd_armature"), default="saved",
+                        help="Recovery/rolling screen only: test current leg gains, optionally with current armature")
+    parser.add_argument("--screen_sensor_stress", action="store_true",
+                        help="Recovery/rolling screen with a saved estimator: enable sensor noise, 20 ms delay and 40 ms hold")
 
 
 def restore_saved_config(saved):
@@ -430,6 +441,8 @@ def restore_saved_config(saved):
         env['rewards']['common_tracking'].setdefault('precision_kernel', 'gaussian')
     active = {k for k, v in env["rewards"]["scales"].items() if v}
     expected = set(class_to_dict(GO2WCfg().rewards.scales))
+    if env['config_version'] < 10:
+        expected.remove('stand_hip_effort')
     if active != expected:
         raise ValueError("Unsupported saved Go2-W reward/phase contract; use its historical source checkout")
 
@@ -454,6 +467,8 @@ def restore_saved_config(saved):
         "env_cfg.sim.impratio", "env_cfg.phase_guidance.posture_gate_rad",
     }, 9: {
         "env_cfg.rewards.reference_pose.rolling_hip_fraction",
+    }, 10: {
+        "env_cfg.rewards.scales.stand_hip_effort", "env_cfg.rewards.quiet_stand_rate_multiplier",
     }}
     excluded = {field: version for version, fields in introduced.items() if env["config_version"] < version
                 for field in fields}
@@ -497,7 +512,7 @@ def restore_saved_config(saved):
 
 
 def critic_width(version):
-    if version not in (2, 3, 4, 5, 6, 7, 8, 9):
+    if version not in (2, 3, 4, 5, 6, 7, 8, 9, 10, 11):
         raise ValueError("Go2-W training schema changed: use the checkpoint's historical source checkout; old rewards/critic inputs will not be replaced by current defaults")
     additional = len(CRITIC_RECOVERY_FIELDS) if version >= 6 else 0
     return 58 + len(CRITIC_REFERENCE_FIELDS) + additional
@@ -509,7 +524,8 @@ def validate_schema(saved):
     width = critic_width(version)
     if (dims.get("num_observations"), dims.get("num_actions"), dims.get("num_privileged_obs")) != (58, 16, width):
         raise ValueError(f"Go2-W schema {version} requires 58 actor inputs, 16 actions and num_privileged_obs={width}")
-    clock = {8: 'command_or_posture', 9: 'command_or_rolling_posture'}.get(version, 'command_demand')
+    clock = 'command_or_rolling_posture' if version >= 9 else (
+        'command_or_posture' if version == 8 else 'command_demand')
     if saved.get('phase_observation_mode') != clock:
         raise ValueError(f"Go2-W schema {version} requires the {clock} clock")
     physics = 3 if version >= 8 else 2
@@ -540,6 +556,8 @@ def validate_schema(saved):
                 raise ValueError("Go2-W physics version 3 requires elliptic friction, impratio=100 and convex contact")
         if version >= 9 and not 0 <= rewards['reference_pose'].get('rolling_hip_fraction', -1) <= 1:
             raise ValueError("Go2-W rolling hip reward fraction must be in [0, 1]")
+        if version >= 10 and not 1 <= rewards.get('quiet_stand_rate_multiplier', 0) < float('inf'):
+            raise ValueError("Go2-W quiet stand rate multiplier must be finite and at least one")
     kernel = saved.get('rewards', {}).get('common_tracking', {}).get('precision_kernel')
     if (version == 2 and kernel not in (None, 'gaussian')
             or version >= 3 and kernel != 'absolute_exponential'):
@@ -548,6 +566,10 @@ def validate_schema(saved):
 
 def configure(env_cfg, train_cfg, args):
     """Select either the new truth stage or a full native training resume."""
+    if env_cfg is not None and args.estimator_init and env_cfg.config_version >= 11 and not env_cfg.velocity_estimator:
+        from robot_gym.utils.velocity_estimator import default_config
+        env_cfg.velocity_estimator = default_config()
+        env_cfg.velocity_estimator['training_stress_fraction'] = .5
     if args.init_stage_from:
         if (args.resume or args.estimator_init or any(getattr(args, k) is not None
                 for k in ("load_run", "checkpoint", "estimator_stage", "velocity_source"))):
@@ -585,20 +607,29 @@ def stage_parent(filename):
     # Equal shapes alone cannot detect reordered actions or rescaled inputs.
     fields = ("asset.joint_names", "asset.robot_file", "asset.sha256", "init_state.default_joint_angles",
               "env.num_actions", "env.num_observations", "normalization", "control.action_scale",
-              "control.control_type", "control.wheel_velocity_target_limit", "control.stiffness",
-              "control.damping", "control.decimation", "sim.dt")
+              "control.control_type", "control.wheel_velocity_target_limit", "control.decimation", "sim.dt")
     for field in fields:
         source, target = parent, current
         for key in field.split("."):
             source, target = getattr(source, key), getattr(target, key)
         if class_to_dict(source) != class_to_dict(target):
             raise ValueError(f"Incompatible stage parent actor contract: {field}")
+    # Keep the original gain guard except for the known 40/1 -> 25/0.8 plant change.
+    def gains(control, name):
+        return control.stiffness[name], control.damping[name]
+
+    if any(gains(parent.control, n) != gains(current.control, n) for n in WHEEL_JOINTS):
+        raise ValueError("Incompatible stage parent wheel gains")
+    if any(gains(parent.control, n) != gains(current.control, n) for n in LEG_JOINTS):
+        if parent.config_version >= 10 or any(gains(parent.control, n) != (40., 1.) for n in LEG_JOINTS):
+            raise ValueError("Incompatible stage parent leg gains")
     if (any(parent.phase_guidance[k] != current.phase_guidance[k] for k in ("period_s", "stance_fraction", "offsets"))
             or class_to_dict(parent_train.actor) != class_to_dict(train.actor)):
         raise ValueError("Incompatible stage parent actor architecture or gait timing")
     return dict(checkpoint=str(checkpoint), checkpoint_sha256=sha256(checkpoint),
                 source_config=str(config_path), source_config_sha256=sha256(config_path),
                 source_config_version=parent.config_version,
+                source_kp=parent.control.stiffness, source_kd=parent.control.damping,
                 phase_observation_mode=parent.phase_observation_mode,
                 posture_gate_rad=parent.phase_guidance.get('posture_gate_rad'),
                 state="parent actor, observation normalizer and action std; fresh critic, critic normalizer and Adam; local iteration zero")

@@ -81,7 +81,7 @@ class TrainingInitialization(unittest.TestCase):
         cfg, train = task_registry.get_cfgs('go2w')
         cfg, train = update_cfg_from_args(cfg, train, args)
         validate_training(args, cfg, train)
-        self.assertEqual(cfg.config_version, 9)
+        self.assertEqual(cfg.config_version, 11)
         self.assertEqual(cfg.training_resume['phase_observation_mode'], 'command_demand')
         self.assertEqual(cfg.phase_observation_mode, 'command_or_rolling_posture')
         self.assertIsNone(cfg.velocity_estimator)
@@ -89,7 +89,15 @@ class TrainingInitialization(unittest.TestCase):
         self.assertEqual((train.runner.resume, train.algorithm.schedule, train.algorithm.learning_rate),
                          (False, 'fixed', 1e-4))
         self.assertEqual(cfg.init_state.default_joint_angles, replay.init_state.default_joint_angles)
-        self.assertEqual(class_to_dict(cfg.control), class_to_dict(replay.control))
+        self.assertEqual(cfg.control.action_scale, replay.control.action_scale)
+        for name in cfg.asset.joint_names:
+            wheel = name.endswith('_foot_joint')
+            self.assertEqual((cfg.control.stiffness[name], cfg.control.damping[name]),
+                             (0., 1.) if wheel else (25., .8))
+            self.assertEqual((replay.control.stiffness[name], replay.control.damping[name]),
+                             (0., 1.) if wheel else (40., 1.))
+        self.assertEqual(cfg.training_resume['source_kp'], replay.control.stiffness)
+        self.assertEqual(cfg.training_resume['source_kd'], replay.control.damping)
         self.assertEqual(cfg.training_resume['checkpoint'], str(parent))
         with self.assertRaisesRegex(ValueError, 'training-only'):
             task_registry.resolve_replay(args)
@@ -111,6 +119,7 @@ class TrainingInitialization(unittest.TestCase):
     def test_schema6_resume_preserves_the_indoor_truth_objective(self):
         old = self.saved['env_cfg']
         old['config_version'] = 6
+        del old['rewards']['quiet_stand_rate_multiplier'], old['rewards']['scales']['stand_hip_effort']
         old['physics_state_version'] = 2
         old['phase_observation_mode'] = 'command_demand'
         del old['phase_guidance']['posture_gate_rad']
@@ -133,6 +142,7 @@ class TrainingInitialization(unittest.TestCase):
         from robot_gym.envs.go2w.go2w_config import stage_parent
         old = self.saved['env_cfg']
         old['config_version'] = 8
+        del old['rewards']['quiet_stand_rate_multiplier'], old['rewards']['scales']['stand_hip_effort']
         old['phase_observation_mode'] = 'command_or_posture'
         del old['rewards']['reference_pose']['rolling_hip_fraction']
         self.config.write_text(yaml.safe_dump(self.saved))
@@ -155,3 +165,15 @@ class TrainingInitialization(unittest.TestCase):
         cfg, train = task_registry.get_cfgs('go2w')
         with self.assertRaisesRegex(ValueError, 'asset.joint_names'):
             cfg, train = update_cfg_from_args(cfg, train, args)
+
+    def test_stage_rejects_unexpected_drive_change(self):
+        from robot_gym.envs.go2w.go2w_config import stage_parent
+        gains = self.saved['env_cfg']['control']['damping']
+        for joint, group in (('FL_foot_joint', 'wheel'), ('FL_hip_joint', 'leg')):
+            with self.subTest(joint=joint):
+                original = gains[joint]
+                gains[joint] = 4.
+                self.config.write_text(yaml.safe_dump(self.saved))
+                with self.assertRaisesRegex(ValueError, f'parent {group} gains'):
+                    stage_parent(self.run / 'model_7.pt')
+                gains[joint] = original

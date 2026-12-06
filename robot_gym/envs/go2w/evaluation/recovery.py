@@ -9,7 +9,7 @@ import torch
 from robot_gym.utils.diagnostics import write_json
 from robot_gym.utils.helpers import set_seed
 from robot_gym.utils.velocity_estimator import enabled, inference_policy
-from ..go2w_config import GO2WCfg, SIDES
+from ..go2w_config import GO2WCfg, LEG_JOINTS, SIDES
 from ..go2w_env import push_moment
 from .diagnostics import loaded_properties
 from .evaluate import swing_events
@@ -56,6 +56,12 @@ def configure_screen(cfg, args):
         cfg.sim.friction_cone = GO2WCfg.sim.friction_cone
         cfg.sim.impratio = GO2WCfg.sim.impratio
         cfg.sim.contact_resolution = GO2WCfg.sim.contact_resolution
+    if args.screen_actuation != 'saved':
+        for field in ('stiffness', 'damping'):
+            gains = getattr(cfg.control, field)
+            gains.update({n: getattr(GO2WCfg.control, field)[n] for n in LEG_JOINTS})
+        if args.screen_actuation == 'leg_pd_armature':
+            cfg.control.armature = GO2WCfg.control.armature.copy()
     if cfg.config_version < 4:
         # Explicit test fixture for 002. Keep its saved inference configuration.
         current = GO2WCfg()
@@ -114,6 +120,22 @@ def physical_steps(data, dt):
     return events
 
 
+def post_landing_hip_load(events, torque, dt, first, stop):
+    """Four hip RMS torques 1–3 s after the last complete planted-to-planted step in a stand."""
+    completed = [e for e in events if e['step'] and not e['censored'] and e['zero_command']
+                 and first <= e['first'] and e['last'] < stop]
+    if not completed:
+        return dict(status='no_observed_step')
+    last = max(e['last'] for e in completed)
+    landing = dict(landing_s=(last - first) * dt, wheels=[e['wheel'] for e in completed if e['last'] == last])
+    start, end = last + round(1. / dt), last + round(3. / dt)
+    if end > stop or any(e['censored'] and e['first'] < end and e['last'] > last for e in events):
+        return dict(status='incomplete', **landing)
+    values = torque[start:end]
+    return dict(status='measured', **landing, hip_mean_nm=values.mean(0).tolist(),
+                hip_rms_nm=np.sqrt(np.mean(values**2, axis=0)).tolist())
+
+
 def corrective_landings(steps, data, hip_error, initial_hip_error, dt, *, eligible=None):
     """Assess same-hip improvement during an uninterrupted command window (default: standing)."""
     if eligible is None:
@@ -166,6 +188,20 @@ def stand_outcome(velocity, yaw_rate, outside, dt, censored):
     success = dwell >= .25 and not censored
     return dict(settled_at_end=bool(success), final_settled_dwell_s=dwell,
                 sustained_settle_after_s=(first + 1) * dt if success else None)
+
+
+def actuator_window(target, velocity, hip_torque, dt):
+    """Per-axis summaries within this window. Target differences never cross phase boundaries."""
+    def rms(x):
+        return np.sqrt(np.mean(np.square(x), axis=0)).tolist()
+
+    mean = hip_torque.mean(axis=0)
+    steps = np.diff(target, axis=0)
+    return dict(samples=len(target), hip_mean_nm=mean.tolist(), hip_rms_nm=rms(hip_torque),
+                hip_ripple_rms_nm=rms(hip_torque - mean), leg_velocity_rms_rad_s=rms(velocity),
+                leg_target_slew_rms_rad_s=rms(steps / dt) if len(steps) else None,
+                leg_largest_target_step_rad=np.abs(steps).max(axis=0).tolist() if len(steps) else None,
+                leg_target_second_difference_rms_rad=rms(np.diff(steps, axis=0)) if len(steps) >= 2 else None)
 
 
 def rolling_outcome(d, use, hip_error, steps, dt, censored):
@@ -240,6 +276,18 @@ def case_metrics(data, env, i, start, *, rolling=False):
                      recovery_s=float(recover.sum()*env.dt),
                      posture_correction_s=float(d['posture_correction'][use].sum()*env.dt),
                      catching_s=float(d['balance_catch'][use].sum()*env.dt))
+        legs = env.leg_action_indices
+        targets = d['applied_actions'][use][:, legs] * env.action_scale[0, legs].cpu().numpy()
+        final = slice(-round(1 / env.dt), None)
+        speed, torque = d['dof_vel'][use][:, legs], d['torques'][use][:, hip]
+        stats['phase_actuation'] = actuator_window(targets, speed, torque, env.dt)
+        stats['final_second_actuation'] = actuator_window(targets[final], speed[final], torque[final], env.dt)
+        if not d['commands'][use].any():
+            stats['after_last_landing'] = post_landing_hip_load(events, d['torques'][:, hip], env.dt,
+                                                               sample[0], sample[-1] + 1)
+        if phase == 0:
+            initial_offset = start['q'][i, legs] - env.default_dof_pos[0, legs].cpu().numpy()
+            stats['first_leg_target_minus_initial_q_rad'] = (targets[0] - initial_offset).tolist()
         if 'catch_outside_disturbance' in d:
             stats['catch_outside_disturbance_s'] = float(d['catch_outside_disturbance'][use].sum()*env.dt)
         if 'estimator_error_m_s' in d:
@@ -419,7 +467,10 @@ def evaluate_recovery(env, runner, args, out, *, actors=None):
             env.push_steps_left[push] = round(.16 / env.cfg.sim.dt)
 
     sources = [args.velocity_source] if args.velocity_source else (['truth', 'estimated'] if enabled(env.cfg) else ['truth'])
-    report = dict(metric_schema_version=2, cases=ROLLING_TRANSITIONS if rolling else CASES,
+    report = dict(metric_schema_version=3, cases=ROLLING_TRANSITIONS if rolling else CASES,
+                  actuation_profile=args.screen_actuation, sensor_stress=args.screen_sensor_stress,
+                  quiet_stand_filter=getattr(args, 'quiet_stand_filter', False),
+                  leg_order=[env.joint_names[j] for j in env.leg_action_indices],
                   seed=args.seed if args.seed is not None else env.cfg.seed,
                   push_duration_s=.16 if push else 0., push_force_y_n_and_height_m=PUSHES if push else {},
                   seconds=[x[0] for x in schedule], hip_order=SIDES, hip_offset_threshold_rad=HIP_OFFSET_RAD,
@@ -466,22 +517,37 @@ def evaluate_recovery(env, runner, args, out, *, actors=None):
             env.cfg.phase_observation_mode = actor['phase_observation_mode']
             if actor['posture_gate_rad'] is not None:
                 env.cfg.phase_guidance = dict(saved_guidance, posture_gate_rad=actor['posture_gate_rad'])
-        set_seed(report['seed'])
         env.set_fixed_command((0., 0., 0.))
+        set_seed(report['seed'])
         pairs = [] if rolling else [(names.index('post_stand'), names.index('post_stand_friction_1.3'))]
         env.reset_pairs = pairs
+        # Draw the physical reset from the same RNG stream used by nominal replay.
+        # Then pad all history slots with the first stressed measurement at this boundary.
+        if args.screen_sensor_stress:
+            env.add_noise = False
         env.reset()
+        if args.screen_sensor_stress:
+            env.add_noise = True
+            env.sensor_history.reset(env.all_env_ids)
+            if getattr(env, 'quiet_sensors', None) is not None:
+                env.quiet_sensors.reset(env.all_env_ids, env.common_step_counter)
+            env.compute_observations()
         env.reset_pairs = []
         initial = [env.dof_pos, env.dof_vel, env.base_pos, env.base_quat, env.base_lin_vel, env.base_ang_vel,
                    env.phase[:, None]]
+        physical = torch.cat([value.flatten(1) for value in initial], dim=1)
+        for a, b in pairs:
+            torch.testing.assert_close(physical[a], physical[b], rtol=0, atol=0)
+        report['initial_physical_state_sha256'] = hashlib.sha256(physical.cpu().numpy().tobytes()).hexdigest()
         frames = [env.get_observations()['policy']]
         if enabled(env.cfg):
             frames.append(env.sensor_history.history)
         # All kinematics and nonclock actor inputs must match, even for different actor contracts.
-        initial += [frame[..., :-2] for frame in frames]
-        initial = torch.cat([v.flatten(1) for v in initial], dim=1)
+        initial = torch.cat([physical, *(frame[..., :-2].flatten(1) for frame in frames)], dim=1)
         clocks = torch.cat([v[..., -2:].flatten(1) for v in frames], dim=1)
-        for a, b in pairs:
+        # Under stress each physical case receives its own seeded sensor realization.
+        # Repeated actor trials still match every case, including its initial noisy frames.
+        for a, b in ([] if args.screen_sensor_stress else pairs):
             torch.testing.assert_close(initial[a], initial[b], rtol=0, atol=0)
             torch.testing.assert_close(clocks[a], clocks[b], rtol=0, atol=0)
         if first is None:

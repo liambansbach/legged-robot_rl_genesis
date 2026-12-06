@@ -385,6 +385,8 @@ def evaluate(args):
     screen = args.eval_mode in ("recovery_screen", "rolling_transitions")
     if args.screen_physics != "saved" and not screen:
         raise ValueError("--screen_physics current requires recovery_screen or rolling_transitions")
+    if (args.screen_actuation != "saved" or args.screen_sensor_stress) and not screen:
+        raise ValueError("Motor and sensor screen settings require recovery_screen or rolling_transitions")
     cfg, train_cfg, checkpoint = task_registry.resolve_replay(args)
     velocity_source = selected_velocity_source(cfg, args.velocity_source)
     actors = None
@@ -419,6 +421,11 @@ def evaluate(args):
     if screen:
         cfg.sim.batch_links_info = cfg.sim.batch_dofs_info = True
         cfg.env.episode_length_s = 60.
+        if args.screen_sensor_stress:
+            if not cfg.velocity_estimator:
+                raise ValueError("--screen_sensor_stress requires a saved actor/estimator pair")
+            cfg.noise.add_noise = True
+            cfg.velocity_estimator.update(sensor_delay_steps=1, sensor_hold_steps=2)
     env, _ = task_registry.make_env("go2w", args=args, env_cfg=cfg)
     env.command_resampling_enabled = False
     train_cfg.runner.resume = True

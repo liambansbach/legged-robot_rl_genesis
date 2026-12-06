@@ -106,6 +106,31 @@ class ReferenceTracking(unittest.TestCase):
         env.rew_buf=torch.zeros(6);env._prepare_reward_function();env.compute_reward()
         torch.testing.assert_close(env.rew_buf,raw*.02)
 
+    def test_quiet_stand_costs_separate_holding_effort_and_requested_motion(self):
+        env = self.fixture()
+        env.commands[:4] = 0.
+        env.hip_indices = [0, 4, 8, 12]
+        env.leg_action_indices = [i for i in range(16) if i % 4 != 3]
+        env.actions = torch.zeros(6, 16)
+        env.actions[:, [0, 3]] = 1.
+        env.last_actions = torch.zeros_like(env.actions)
+        env.torques = torch.zeros_like(env.actions)
+        env.torques[:, 0] = -4.
+        env.torques[:, 3] = 20.
+        env.next_gait_state = torch.zeros(6, 3)
+        env.next_gait_state[1, 0] = 1.
+        env.recovery_relief = torch.tensor([0., 0., 1., 0., 0., 0.])
+        torch.testing.assert_close(env._reward_leg_action_rate(), torch.tensor([6., .1, .1, 6., 1., 1.]))
+        torch.testing.assert_close(env._reward_stand_hip_effort(), torch.tensor([10., 0., 0., 10., 0., 0.]))
+        env.torque_limits = torch.ones(16) * 20.
+        env.wheel_action_indices = [3, 7, 11, 15]
+        normalized = env._reward_normalized_effort()
+        torch.testing.assert_close(normalized[1:3] - .25, (normalized[:1] - .25).expand(2) * .1)
+        env.cfg.config_version = 10
+        env.cfg.rewards.quiet_stand_rate_multiplier = 3.
+        torch.testing.assert_close(env._reward_leg_action_rate(), torch.tensor([3., 1., 1., 3., 1., 1.]))
+        torch.testing.assert_close(env._reward_stand_hip_effort(), torch.tensor([10., 10., 10., 10., 0., 0.]))
+
     def test_targeted_contacts_deduplicate_and_exclude_adjacent_ground(self):
         allowed=~torch.eye(4,dtype=torch.bool)
         allowed[0,1]=allowed[1,0]=False

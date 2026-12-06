@@ -80,13 +80,18 @@ class SensorHistory:
     Reset invalidates only selected rows; next acquisition repeats its first frame.
     """
 
-    def __init__(self, num_envs, spec, cfg, device):
+    def __init__(self, num_envs, spec, cfg, device, *, training=False):
         self.spec, self.cfg = spec, cfg
         self.indices = torch.tensor(spec["feature_indices"], device=device)
         self.live = torch.tensor(spec["live_feature_indices"], device=device)
         size = len(spec["feature_indices"])
         self.history = torch.zeros(num_envs, cfg["history_length"], size, device=device)
-        self.delay = torch.zeros(num_envs, cfg["sensor_delay_steps"] + 1, size, device=device)
+        self.stress_fraction = cfg.get("training_stress_fraction", 0.) if training else 0.
+        if not 0. <= self.stress_fraction <= 1.:
+            raise ValueError("Training sensor stress fraction must be in [0, 1]")
+        self.stressed = torch.zeros(num_envs, dtype=torch.bool, device=device) if self.stress_fraction else None
+        depth = max(cfg["sensor_delay_steps"], int(self.stressed is not None))
+        self.delay = torch.zeros(num_envs, depth + 1, size, device=device)
         self.held = torch.zeros(num_envs, size, device=device)
         self.initial_frame = torch.zeros_like(self.held)
         self.bias = torch.zeros_like(self.held)
@@ -110,7 +115,12 @@ class SensorHistory:
         # Only reset rows receive a first measurement; other rows do not age.
         advance = torch.ones_like(fresh) if boundary else fresh
         if bool(advance.any()):
-            acquire = fresh | (advance & (self.age.remainder(self.cfg["sensor_hold_steps"]) == 0))
+            hold = self.cfg["sensor_hold_steps"]
+            if self.stressed is not None:
+                # One coherent timing profile per episode. Refreshing a live command never resamples it.
+                self.stressed[fresh] = torch.rand_like(self.age[fresh], dtype=torch.float) < self.stress_fraction
+                hold = torch.where(self.stressed, 2, hold)
+            acquire = fresh | (advance & (self.age.remainder(hold) == 0))
             measured = frame[acquire]
             # Premeasured frames (or noise-free replay) need only the sampler and history.
             if noise_scale is not None:
@@ -122,7 +132,9 @@ class SensorHistory:
             self.held[acquire] = measured
             self.delay[advance] = torch.cat((self.delay[advance, 1:], self.held[advance, None]), dim=1)
             self.delay[fresh] = self.held[fresh, None]
-            received = self.delay[:, 0].clone()
+            received = self.delay[:, -1-self.cfg["sensor_delay_steps"]].clone()
+            if self.stressed is not None:
+                received = torch.where(self.stressed[:, None], self.delay[:, -2], received)
             received[:, self.live] = frame[:, self.live]
             self.history[advance] = torch.cat((self.history[advance, 1:], received[advance, None]), dim=1)
             self.history[fresh] = received[fresh, None]
@@ -188,6 +200,12 @@ class EstimatedPolicy(nn.Module):
         return self.actor(obs).clamp(-self.action_limit, self.action_limit), velocity
 
 
+def _estimated_policy(inputs, actor, env):
+    model = EstimatedPolicy(inputs, actor, env.cfg.normalization.clip_actions)
+    wrap = getattr(env, "wrap_estimated_policy", None)
+    return wrap(model) if wrap else model
+
+
 def inference_policy(runner, env, source=None):
     """The common play/evaluation composition; native inference alone is actor-only."""
     source = selected_velocity_source(env.cfg, source)
@@ -198,8 +216,7 @@ def inference_policy(runner, env, source=None):
     print(f"Velocity input: {source}; estimator history {env.cfg.velocity_estimator['history_length']} frames", flush=True)
     if source == "truth":
         return runner.get_inference_policy(device=env.device)
-    model = EstimatedPolicy(runner.alg.velocity_input, runner.alg.actor.as_jit(),
-                            env.cfg.normalization.clip_actions).to(env.device).eval()
+    model = _estimated_policy(runner.alg.velocity_input, runner.alg.actor.as_jit(), env).to(env.device).eval()
 
     def act(obs):
         actions, velocity = model(obs["estimator_history"])
@@ -216,5 +233,4 @@ def selected_velocity_source(cfg, source=None):
 
 
 def deployment_policy(runner, env):
-    return EstimatedPolicy(copy.deepcopy(runner.alg.velocity_input), runner.alg.actor.as_jit(),
-                           env.cfg.normalization.clip_actions).cpu().eval()
+    return _estimated_policy(copy.deepcopy(runner.alg.velocity_input), runner.alg.actor.as_jit(), env).cpu().eval()

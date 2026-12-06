@@ -35,6 +35,36 @@ class PolicyHistory:
         return self.values
 
 
+def limit_command(command, envelope):
+    """Scale one body command [vx m/s, vy m/s, yaw rad/s] into its trained envelope.
+
+    A single nonzero axis may use its single-axis range. Combined axes must stay in
+    the mixed ranges and, if declared, satisfy |vx| + |vy| + lever_arm * |yaw| <= budget.
+    One common factor keeps the commanded direction and turn radius.
+    """
+    command = np.asarray(command, dtype=np.float64)
+    if command.shape != (3,) or not np.isfinite(command).all():
+        raise ValueError("Body command must contain three finite values: vx, vy, yaw")
+    active = command != 0
+    mixed = active.sum() > 1
+    ranges = np.asarray(envelope['mixed_ranges' if mixed else 'single_axis_ranges'], dtype=np.float64)
+    if ranges.shape != (3, 2) or not np.isfinite(ranges).all():
+        raise ValueError("Command envelope needs a finite lower and upper bound for each axis")
+    if ((ranges[:, 0] > 0) | (ranges[:, 1] < 0)).any():
+        raise ValueError("Command envelope ranges must contain zero")
+    bound = np.where(command > 0, ranges[:, 1], -ranges[:, 0])
+    magnitude = np.abs(command)
+    scale = min([1.] + [b / m for b, m in zip(bound[active], magnitude[active])])
+    budget = envelope.get('mixed_wheel_budget_m_s')
+    if mixed and budget is not None:
+        lever = envelope['yaw_lever_arm_m']
+        if not (np.isfinite(budget) and budget > 0 and np.isfinite(lever) and lever >= 0):
+            raise ValueError("Mixed command budget must be positive and the yaw lever nonnegative and finite")
+        demand = magnitude[0] + magnitude[1] + lever * magnitude[2]
+        scale = min(scale, budget / demand)
+    return tuple(float(v) for v in command * scale)
+
+
 def _command_demand(commands, axes, thresholds):
     limits = np.asarray(thresholds)
     demands = np.clip((abs(commands[:, axes]) - limits[:, 0]) / (limits[:, 1] - limits[:, 0]), 0, 1)

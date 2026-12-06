@@ -4,6 +4,7 @@ import sys
 import unittest
 from unittest.mock import Mock, patch
 
+import numpy as np
 import torch
 
 from robot_gym.envs.base.legged_robot import LeggedRobot
@@ -60,7 +61,7 @@ class CurrentConfig(unittest.TestCase):
         expected = {'tracking_x', 'tracking_y', 'tracking_yaw', 'reference_pose', 'reference_height',
             'orientation', 'phase_clearance', 'phase_support', 'wheel_corridor', 'insufficient_support',
             'sensor_vertical_velocity', 'ang_vel_xy', 'wheel_rate_zero', 'contact_safety',
-            'normalized_effort', 'leg_action_rate', 'wheel_action_rate', 'lateral_wheel_scrub',
+            'normalized_effort', 'leg_action_rate', 'wheel_action_rate', 'lateral_wheel_scrub', 'stand_hip_effort',
             'dof_pos_limits', 'torque_limits', 'termination', 'straight_cross_track', 'straight_heading'}
         self.assertEqual(set(active), expected)
         self.assertTrue(all(active.values()))
@@ -118,11 +119,37 @@ class CurrentConfig(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'canonical'):
             validate_training(args, cfg, train)
 
+    def test_armature_draws_respect_named_families_and_legacy_interval(self):
+        cfg, _, _ = resolved()
+        env = Go2WEnv.__new__(Go2WEnv)
+        env.cfg, env.device, env.num_envs = cfg, 'cpu', 24
+        env.joint_names = list(reversed(cfg.asset.joint_names))
+        env.num_dof = len(env.joint_names)
+        env.joint_dof_idx = list(range(6, 6 + env.num_dof))
+        env.robot = Mock()
+        env.robot.get_dofs_armature.side_effect = lambda _: env.robot.set_dofs_armature.call_args.args[0]
+        for randomize in (False, True):
+            cfg.domain_rand.randomize_armature = randomize
+            env._set_motor_dynamics()
+            for group, nominal, bounds in zip(cfg.domain_rand.armature_groups, (.017, .019, .036, .01),
+                                               cfg.domain_rand.armature_range):
+                samples = env.armature_samples[:, [env.joint_names.index(n) for n in group]]
+                torch.testing.assert_close(samples, samples[:, :1].expand_as(samples))
+                if randomize:
+                    self.assertTrue(((samples >= bounds[0]) & (samples <= bounds[1])).all())
+                    self.assertGreater(float(samples.std()), 0.)
+                else:
+                    torch.testing.assert_close(samples, torch.full_like(samples, nominal))
+        cfg.domain_rand.armature_range = [.005, .020]
+        env._set_motor_dynamics()
+        self.assertTrue(((env.armature_samples >= .005) & (env.armature_samples <= .020)).all())
+
     def test_schema4_resume_keeps_the_saved_reset_and_reward_contract(self):
         cfg, train, _ = resolved()
         saved = dict(env_cfg=class_to_dict(cfg), train_cfg=class_to_dict(train))
         old = saved['env_cfg']
         old['config_version'] = 4
+        del old['rewards']['quiet_stand_rate_multiplier'], old['rewards']['scales']['stand_hip_effort']
         del old['rewards']['reference_pose']['rolling_hip_fraction']
         old['phase_observation_mode'] = 'command_demand'
         del old['phase_guidance']['posture_gate_rad']
@@ -431,6 +458,75 @@ class CurrentConfig(unittest.TestCase):
                           train.algorithm.lam, train.algorithm.entropy_coef), ('fixed', 1e-4, .995, .95, .003))
         self.assertEqual(train.actor.distribution_cfg['init_std'], .4)
         self.assertEqual(train.actor.distribution_cfg['std_range'], [.1, .7])
+
+
+class CommandEnvelope(unittest.TestCase):
+    """Deployment and manual replay limit commands to what navigation_commands() samples."""
+
+    def envelope(self):
+        cfg, _, _ = resolved()
+        env = Go2WEnv.__new__(Go2WEnv)
+        env.cfg = cfg
+        return cfg, env.command_envelope()
+
+    def test_sampled_training_commands_pass_unchanged(self):
+        from robot_gym.envs.go2w.go2w_env import navigation_commands
+        from robot_gym.utils.deployment_history import limit_command
+        cfg, envelope = self.envelope()
+        torch.manual_seed(3)
+        families = torch.arange(7).repeat(3000)
+        commands, _ = navigation_commands(families, class_to_dict(cfg.commands.ranges), cfg.commands)
+        limited = torch.tensor([limit_command(c, envelope) for c in commands.tolist()], dtype=torch.float64)
+        torch.testing.assert_close(limited, commands.double(), atol=1e-6, rtol=1e-6)
+        # The sample covers single-axis reserve draws and budget-limited mixed draws.
+        speed = commands[:, 0].abs() + commands[:, 1].abs() + envelope['yaw_lever_arm_m'] * commands[:, 2].abs()
+        mixed = (commands != 0).sum(1) > 1
+        self.assertGreater(commands[:, 0].max(), 1.0)
+        self.assertGreater(speed[mixed].max(), 1.29)
+
+    def test_box_corners_scale_into_mixed_core_and_wheel_budget(self):
+        from robot_gym.utils.deployment_history import limit_command
+        _, envelope = self.envelope()
+        self.assertEqual(envelope['single_axis_ranges'], [[-1.0, 1.5], [-0.6, 0.6], [-1.5, 1.5]])
+        self.assertEqual(envelope['mixed_ranges'], [[-0.3, 1.0], [-0.3, 0.3], [-1.0, 1.0]])
+        lever = envelope['yaw_lever_arm_m']
+        for single, expected in (((1.5, 0., 0.), (1.5, 0., 0.)), ((2., 0., 0.), (1.5, 0., 0.)),
+                                 ((-1.2, 0., 0.), (-1., 0., 0.)), ((0., 0., -2.), (0., 0., -1.5)),
+                                 ((0., 0., 0.), (0., 0., 0.))):
+            self.assertEqual(limit_command(single, envelope), expected)
+        for raw in ((1.0, 0.3, 1.0), (1.5, 0.5, 1.5), (1.5, 0.5, -1.5), (1.5, 0., 1.5), (0., .5, 1.5), (-1., -.6, .2)):
+            limited = limit_command(raw, envelope)
+            ratio = np.divide(limited, raw, out=np.zeros(3), where=np.asarray(raw) != 0)
+            # One factor keeps the direction and turn radius.
+            np.testing.assert_allclose(ratio[np.asarray(raw) != 0], ratio[np.asarray(raw) != 0][0])
+            self.assertLess(ratio.max(), 1.)
+            box = np.asarray(envelope['mixed_ranges'])
+            self.assertTrue(((box[:, 0] - 1e-12 <= limited) & (limited <= box[:, 1] + 1e-12)).all(), raw)
+            self.assertLessEqual(abs(limited[0]) + abs(limited[1]) + lever * abs(limited[2]),
+                                 envelope['mixed_wheel_budget_m_s'] + 1e-12)
+        np.testing.assert_allclose(limit_command((1.5, 0.5, -1.5), envelope), (.85334, .28445, -.85334), atol=1e-5)
+        no_budget = dict(envelope, mixed_wheel_budget_m_s=None)
+        self.assertEqual(limit_command((1.0, 0.3, 1.0), no_budget), (1.0, 0.3, 1.0))
+        with self.assertRaisesRegex(ValueError, 'contain zero'):
+            limit_command((.5, 0., 0.), dict(envelope, single_axis_ranges=[[.1, 1.], [0, 0], [0, 0]]))
+
+    def test_runs_without_wheel_budget_keep_their_unlimited_interface(self):
+        cfg, _ = self.envelope()
+        cfg.commands.sampling.pop('mixed_wheel_budget_m_s')
+        env = Go2WEnv.__new__(Go2WEnv)
+        env.cfg = cfg
+        self.assertIsNone(env.command_envelope())
+
+    def test_invalid_commands_and_envelopes_cannot_produce_a_target(self):
+        from robot_gym.utils.deployment_history import limit_command
+        _, envelope = self.envelope()
+        for invalid in ((np.nan, 0, 0), (0, np.inf, 0), (0, 0), [[0, 0, 0]]):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                limit_command(invalid, envelope)
+        for fields in (dict(mixed_ranges=[[0, 1]]), dict(mixed_ranges=[[0, np.nan]] * 3),
+                       dict(mixed_wheel_budget_m_s=-1), dict(yaw_lever_arm_m=np.inf)):
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                limit_command((1, .2, 1), dict(envelope, **fields))
 
 
 if __name__ == '__main__':

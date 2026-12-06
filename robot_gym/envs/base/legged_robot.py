@@ -47,7 +47,8 @@ class LeggedRobot(BaseTask):
         self.sensor_history = None
         if enabled(self.cfg):
             self.sensor_history = SensorHistory(self.num_envs, self.velocity_estimator_spec(),
-                                                self.cfg.velocity_estimator, self.device)
+                                                self.cfg.velocity_estimator, self.device,
+                                                training=not getattr(self.cfg.env, 'play_mode', False))
             self.velocity_target = self.base_lin_vel.clone()
 
         self._prepare_reward_function()
@@ -354,11 +355,16 @@ class LeggedRobot(BaseTask):
                 raise ValueError("Armature values must be finite and nonnegative")
             self.armature_samples = nominal.expand(self.num_envs, -1).clone()
             if dr.randomize_armature:
-                low, high = dr.armature_range
                 groups = dr.armature_groups
                 names = [name for group in groups for name in group]
-                if sorted(names) != sorted(self.joint_names) or not 0 <= low <= high < float('inf'):
-                    raise ValueError("Armature randomization requires a finite range and disjoint complete joint groups")
+                bounds = torch.as_tensor(dr.armature_range, device=self.device, dtype=nominal.dtype)
+                if bounds.shape == (2,):  # Historical runs used one absolute interval for every group.
+                    bounds = bounds.expand(len(groups), 2)
+                if bounds.shape != (len(groups), 2) or not torch.isfinite(bounds).all():
+                    raise ValueError("Armature needs one finite [low, high] interval per group")
+                low, high = bounds.unbind(dim=1)
+                if sorted(names) != sorted(self.joint_names) or (low < 0).any() or (low > high).any():
+                    raise ValueError("Armature needs ordered nonnegative bounds and disjoint complete joint groups")
                 draws = low + (high - low) * torch.rand((self.num_envs, len(groups)), device=self.device)
                 for i, group in enumerate(groups):
                     ids = [self.joint_names.index(name) for name in group]
