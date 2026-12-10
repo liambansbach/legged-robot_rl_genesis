@@ -40,7 +40,6 @@ def train(args):
         "initial_learning_rate": runner.alg.learning_rate, "entropy_coef": runner.alg.entropy_coef,
         **env.training_metadata(), "status": "before_updates",
     }
-    write_json(output / "preparation.json", metadata)
     from robot_gym.utils.velocity_estimator import enabled
     from robot_gym.utils.estimator_ppo import TrainingBudgetReached, assert_frozen_parent
     if enabled(env.cfg):
@@ -50,6 +49,7 @@ def train(args):
             initial_counters=runner.alg.stage_counts.copy(),
             optimizer_change="none" if runner.alg.stage == "warmup" else f"retain Adam moments; fixed PPO LR {runner.alg.learning_rate}",
             trajectory_continuation="new simulator/RNG episode; learning states restored")
+    write_json(output / "preparation.json", metadata)
     try:
         runner.learn(num_learning_iterations=training.runner.max_iterations, init_at_random_ep_len=True)
         metadata["status"] = "completed"
@@ -58,7 +58,8 @@ def train(args):
         print(str(error), flush=True)
         runner.save(str(output / f"model_{runner.current_learning_iteration}.pt"))
     except (Exception, KeyboardInterrupt):
-        if enabled(env.cfg):
+        # A robust PPO update can be interrupted between minibatches. Keep its last complete checkpoint.
+        if enabled(env.cfg) and "leg_gradient_coef" not in runner.alg.estimator_config:
             runner.save(str(output / f"model_{runner.current_learning_iteration}.pt"))
         raise
     finally:

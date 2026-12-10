@@ -50,6 +50,36 @@ def algorithm(stage='warmup'):
 
 
 class VelocityEstimatorTests(unittest.TestCase):
+    def test_leg_regularization_matches_native_ppo_at_zero_and_changes_actor_at_positive_weight(self):
+        def experiment(coefficient):
+            torch.manual_seed(431)
+            _, obs, alg = algorithm('finetune')
+            alg.start_stage()
+            if coefficient is not None:
+                alg.estimator_config["leg_gradient_coef"] = coefficient
+            with torch.inference_mode():
+                for _ in range(2):
+                    alg.act(obs)
+                    alg.process_env_step(obs, torch.randn(4), torch.zeros(4), {})
+                    obs = obs.apply(torch.randn_like)
+                alg.compute_returns(obs)
+            metrics = alg.update()
+            return alg, metrics
+
+        native, baseline = experiment(None)
+        zero, control = experiment(0.)
+        regularized, penalized = experiment(1.)
+        for key in ("value", "surrogate", "entropy", "symmetry"):
+            self.assertAlmostEqual(baseline[key], control[key], places=5)
+        for key in ("actor_state_dict", "critic_state_dict", "optimizer_state_dict"):
+            torch.testing.assert_close(native.save()[key], zero.save()[key])
+        torch.testing.assert_close(native.estimator.state_dict(), zero.estimator.state_dict())
+        torch.testing.assert_close(native.estimator_optimizer.state_dict(), zero.estimator_optimizer.state_dict())
+        self.assertGreater(control["leg_gradient_penalty"], 0.)
+        self.assertEqual(penalized["leg_gradient_penalty"], control["leg_gradient_penalty"])
+        self.assertFalse(torch.equal(zero.actor.mlp[0].weight, regularized.actor.mlp[0].weight))
+        self.assertEqual(regularized.save()["velocity_estimator"]["counters"]["robust_updates"], 1)
+
     def test_training_timing_profiles_hold_sensors_and_keep_controller_fields_live(self):
         torch.manual_seed(19)
         cfg = dict(default_config(), training_stress_fraction=.5)

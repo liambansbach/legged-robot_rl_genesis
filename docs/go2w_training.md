@@ -97,6 +97,20 @@ The ROS profile and training history apply the same external `leg_velocity_filte
 
 For matched replay, add `--feedback_test 1 10 0.5` to the play or recovery-screen command for either the schema-11 parent or its schema-12 continuation. The arguments select the fraction of the fitted compliance, target delay in ms and weight on the previous filtered leg velocity. Use `--feedback_test 1 10 0` to measure the weights' sensitivity with raw input. Use `--feedback_test 0 0 0.5` for rigid explicit PD at zero delay.
 
+### Continue over a wider range of drive responses
+
+Schema 13 continues a schema-12 actor and estimator with their saved leg-velocity filter. Set `$pair` to the native parent directory and select its checkpoint. The example runs 1,000 additional PPO updates. The training clock uses the cumulative wall time stored in the checkpoint.
+
+```powershell
+python -m robot_gym.scripts.train --task go2w --resume --load_run "$pair" --checkpoint 447 --robust_feedback 0.0001 --num_envs 4096 --max_iterations 1000 --training_seconds 172800 --seed 91 --experiment_name go2w_robust_raw --logger tensorboard --headless
+```
+
+Over 150 completed updates, new episodes progressively cover 0.5–1.5 times the identified compliance, zero to 15 ms of target delay in 5 ms steps, and 0.7–2 times the fitted spring stiffness. One stiffness factor applies to the twelve leg drives for the episode. Fifteen percent of resets use rigid leg PD. Native resumes restore the curriculum counter, optimizer and filter settings. Start them with `--resume` and the saved schema-13 run and checkpoint.
+
+The coefficient multiplies an estimate of the squared sensitivity of the twelve mean leg actions to the normalized actor input. A zero coefficient gives the PPO control arm and still logs the measured penalty. TensorBoard records the unweighted and weighted penalties, the RMS leg target rate and target alternation during zero command at compliance ≥ 1 and delay ≥ 10 ms. The latter two statistics use the sampled training actions. Use deterministic replay to evaluate a checkpoint.
+
+Use `--feedback_test 1 15 0.5 0.7` to replay the filtered arm with the nominal compliance, 15 ms of delay and 70% stiffness. Use a third argument of zero for the raw arm. Keep the action-side stand filter off for the first candidate screens. Check steady longitudinal target rate, settling after each command release, tracking errors, lateral wheel lift and push response against the same reference on the same drive model.
+
 ## Training assumptions
 
 Schema 11 varies the action-rate and leg-effort costs with the correction and catch state. The estimator can train with a mixture of nominal and delayed sensor histories. The optional stand filter is applied at estimated inference and export.

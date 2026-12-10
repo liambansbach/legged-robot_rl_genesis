@@ -412,8 +412,10 @@ class GO2WCfgPPO(LeggedRobotCfgPPO):
 def add_arguments(parser):
     parser.add_argument("--hardware_feedback", nargs="?", const=.5, type=float, metavar="DQ_WEIGHT",
                         help="Fine-tune a schema-11 pair on the measured drive and 5 ms delay grid, with optional leg velocity filtering (default 0.5)")
-    parser.add_argument("--feedback_test", nargs=3, type=float, metavar=("COMPLIANCE", "DELAY_MS", "DQ_WEIGHT"),
-                        help="Play/evaluate a Go2-W pair on a fixed drive response, target delay and leg velocity filter")
+    parser.add_argument("--robust_feedback", type=float, metavar="GRADIENT_COEF",
+                        help="Continue a schema-12 pair over wider drive conditions using a leg action gradient penalty")
+    parser.add_argument("--feedback_test", nargs="+", type=float, metavar="VALUE",
+                        help="Play/evaluate with COMPLIANCE DELAY_MS DQ_WEIGHT [STIFFNESS_FACTOR]")
     parser.add_argument("--quiet_stand_filter", action="store_true",
                         help="Play/evaluate/export a full Go2-W pair with bounded leg-target smoothing at rest")
     parser.add_argument("--init_stage_from", metavar="CHECKPOINT.pt",
@@ -518,7 +520,7 @@ def restore_saved_config(saved):
 
 
 def critic_width(version):
-    if version not in (2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12):
+    if version not in (2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13):
         raise ValueError("Go2-W training schema changed: use the checkpoint's historical source checkout; old rewards/critic inputs will not be replaced by current defaults")
     additional = len(CRITIC_RECOVERY_FIELDS) if version >= 6 else 0
     return 58 + len(CRITIC_REFERENCE_FIELDS) + additional
@@ -528,7 +530,7 @@ def validate_schema(saved):
     version = saved.get('config_version')
     dims = saved.get("env", {})
     width = critic_width(version)
-    if version == 12:
+    if version >= 12:
         drive = saved["control"]["leg_drive"]
         coefficients = drive["kcj"]
         if (set(coefficients) != {"hip", "thigh", "calf"} or any(
@@ -547,6 +549,13 @@ def validate_schema(saved):
                 or not 0 <= drive["scale_range"][0] <= drive["scale_range"][1] < math.inf
                 or not 0 < drive["torque_mean_s"] < math.inf):
             raise ValueError("Invalid Go2-W hardware feedback or timing settings")
+        if version == 13:
+            low, high = drive["stiffness_range"]
+            if (not 0 < low <= 1 <= high < math.inf or not 0 < drive["evaluation_stiffness"] < math.inf
+                    or not isinstance(drive["ramp_updates"], int) or drive["ramp_updates"] <= 0
+                    or not 0 <= saved["velocity_estimator"]["leg_gradient_coef"] < math.inf
+                    or saved["velocity_estimator"]["stage"] != "finetune"):
+                raise ValueError("Invalid robust Go2-W drive curriculum or gradient penalty")
     if (dims.get("num_observations"), dims.get("num_actions"), dims.get("num_privileged_obs")) != (58, 16, width):
         raise ValueError(f"Go2-W schema {version} requires 58 actor inputs, 16 actions and num_privileged_obs={width}")
     clock = 'command_or_rolling_posture' if version >= 9 else (
@@ -609,6 +618,19 @@ def configure(env_cfg, train_cfg, args):
     if getattr(args, "feedback_test", None) is not None:
         raise ValueError("--feedback_test is an evaluation setting")
     weight = getattr(args, "hardware_feedback", None)
+    coefficient = getattr(args, "robust_feedback", None)
+    if coefficient is not None:
+        if not args.resume or weight is not None or not 0 <= coefficient < math.inf:
+            raise ValueError("--robust_feedback requires a native resume and a finite nonnegative coefficient")
+        if env_cfg is not None:
+            if env_cfg.config_version != 12 or env_cfg.velocity_estimator["stage"] != "finetune":
+                raise ValueError("Start robust feedback from a schema-12 fine-tuned pair; resume later runs without the stage flag")
+            env_cfg.config_version = 13
+            env_cfg.control.leg_drive.update(scale_range=[.5, 1.5], rigid_fraction=.15, delay_steps_range=[0, 3],
+                                            stiffness_range=[.7, 2.], evaluation_stiffness=1., ramp_updates=150)
+            env_cfg.velocity_estimator["leg_gradient_coef"] = coefficient
+        if train_cfg is not None:
+            train_cfg.runner.save_interval = 50
     if weight is not None and env_cfg is not None:
         if not args.resume:
             raise ValueError("--hardware_feedback requires --resume with a native actor/estimator pair")

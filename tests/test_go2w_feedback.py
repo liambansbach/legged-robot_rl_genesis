@@ -5,8 +5,8 @@ from unittest.mock import Mock
 import numpy as np
 import torch
 
-from robot_gym.envs.go2w.leg_drive import LegDrive
-from robot_gym.envs.go2w.go2w_config import GO2WCfg, GO2WCfgPPO, enable_hardware_feedback, restore_saved_config
+from robot_gym.envs.go2w.leg_drive import LegDrive, StandTargetRates
+from robot_gym.envs.go2w.go2w_config import GO2WCfg, GO2WCfgPPO, configure, enable_hardware_feedback, restore_saved_config
 from robot_gym.envs.go2w.go2w_env import Go2WEnv
 from robot_gym.utils.helpers import class_to_dict
 from robot_gym.utils.deployment_history import PolicyHistory
@@ -14,6 +14,65 @@ from robot_gym.utils.velocity_estimator import SensorHistory, default_config
 
 
 class FeedbackTests(unittest.TestCase):
+    def test_robust_stage_round_trip_and_fixed_stiffness(self):
+        cfg, train = GO2WCfg(), GO2WCfgPPO()
+        cfg.velocity_estimator = dict(default_config(), stage="finetune")
+        enable_hardware_feedback(cfg)
+        args = SimpleNamespace(robust_feedback=.001, resume=True, estimator_init=False, init_stage_from=None,
+                               load_run="run", resolved_checkpoint="run/model.pt")
+        configure(cfg, train, args)
+        data = dict(env_cfg=class_to_dict(cfg), train_cfg=class_to_dict(train))
+        restored, restored_train = restore_saved_config(data)
+        self.assertEqual(data["env_cfg"], class_to_dict(restored))
+        self.assertEqual(restored_train.runner.save_interval, 50)
+        Go2WEnv.configure_evaluation(restored, SimpleNamespace(feedback_test=[1.5, 15, .5, .7]))
+        self.assertEqual(restored.control.leg_drive["evaluation_stiffness"], .7)
+        self.assertEqual(restored.control.leg_drive["evaluation_delay_steps"], 3)
+
+    def test_stand_target_rates_censor_reset_and_command_changes(self):
+        monitor = StandTargetRates(torch.zeros(2, 1))
+        stand = torch.tensor([True, True])
+        monitor.add(stand, torch.zeros(2, 1))
+        monitor.add(stand, torch.tensor([[2.], [1.]]))
+        monitor.reset([1])
+        monitor.add(stand, torch.tensor([[-2.], [99.]]))
+        monitor.add(~stand, torch.ones(2, 1))
+        result = monitor.collect()
+        self.assertEqual(result["hard_stand_ticks"], 3)
+        self.assertEqual(result["hard_stand_pairs"], 1)
+        self.assertAlmostEqual(result["hard_stand_target_rms_rad_s"], 3**.5)
+        self.assertAlmostEqual(result["hard_stand_target_alternation"], -1.)
+        self.assertNotIn("hard_stand_target_alternation", monitor.collect())
+
+    def test_drive_curriculum_at_start_midpoint_and_after_resume(self):
+        cfg = GO2WCfg()
+        cfg.velocity_estimator = default_config()
+        enable_hardware_feedback(cfg)
+        settings = dict(cfg.control.leg_drive, ramp_updates=150, scale_range=[.5, 1.5],
+                        stiffness_range=[.7, 2.], delay_steps_range=[0, 3], rigid_fraction=.15)
+        n = 2048
+        cfg.env.play_mode = cfg.sim.batch_dofs_info = False
+        env = SimpleNamespace(leg_action_indices=[0], wheel_action_indices=[1], actions=torch.zeros(n, 2),
+                              action_delay_steps=torch.zeros(n, dtype=torch.long), cfg=cfg, device="cpu",
+                              dof_vel_limits=torch.ones(2), torque_limits=torch.ones(2),
+                              joint_names=["FL_hip_joint", "FL_foot_joint"], dof_pos=torch.zeros(n, 2),
+                              base_p_gains=torch.ones(2), base_d_gains=torch.ones(2))
+        drive = LegDrive(env, settings)
+        drive.reset_response = Mock()
+        with torch.random.fork_rng(devices=[]):
+            for count, progress in ((0, 0.), (75, .5), (150, 1.), (328, 1.)):
+                torch.manual_seed(73)
+                drive.completed_updates = count
+                drive.reset(env, torch.arange(n))
+                _, scale, _, _, stiffness = drive.reset_response.call_args.args
+                active = scale[scale > 0]
+                self.assertAlmostEqual(active.min().item(), .65 - .15 * progress, delta=.01)
+                self.assertAlmostEqual(active.max().item(), 1. + .5 * progress, delta=.01)
+                self.assertAlmostEqual((scale == 0).float().mean().item(), .15, delta=.025)
+                self.assertAlmostEqual(stiffness.min().item(), 1. - .3 * progress, delta=.01)
+                self.assertAlmostEqual(stiffness.max().item(), 1. + progress, delta=.01)
+                self.assertAlmostEqual((drive.delay == 3).float().mean().item(), progress / 4, delta=.025)
+
     def test_feedback_stage_round_trips_without_changing_parent(self):
         cfg = GO2WCfg()
         cfg.velocity_estimator = default_config()
@@ -90,6 +149,15 @@ class FeedbackTests(unittest.TestCase):
         kept = drive.state[1].clone()
         drive.reset_response(ids[:1], torch.ones(1), zeros[:1]+25., zeros[:1]+.8)
         torch.testing.assert_close(drive.state[1], kept)
+
+        # Multiplying k in the effective system must preserve damping, inertia and PD gain.
+        original = drive.nominal.clone()
+        drive.reset_response(ids, torch.full((2,), .85), zeros + 25., zeros + .8, torch.full_like(zeros, .7))
+        scaled = drive.transition.clone()
+        drive.nominal[:, 0] *= .7
+        drive.reset_response(ids, torch.full((2,), .85), zeros + 25., zeros + .8)
+        torch.testing.assert_close(drive.transition, scaled)
+        drive.nominal.copy_(original)
 
         # Two environments latch the new wheel and leg targets at different physics steps.
         env.robot = Mock()

@@ -151,16 +151,21 @@ class Go2WEnv(LeggedRobot):
 
     @staticmethod
     def configure_evaluation(cfg, args):
-        if getattr(args, "hardware_feedback", None) is not None:
-            raise ValueError("--hardware_feedback is for training; use --feedback_test for replay")
+        if getattr(args, "hardware_feedback", None) is not None or getattr(args, "robust_feedback", None) is not None:
+            raise ValueError("Use --feedback_test for replay of a feedback training stage")
         trial = getattr(args, "feedback_test", None)
         if trial is not None:
-            scale, delay_ms, weight = trial
-            if not (0 <= scale <= 1.25 and delay_ms in (0., 5., 10., 15.) and 0 <= weight < 1):
-                raise ValueError("Expected compliance in [0,1.25], delay 0/5/10/15 ms and dq weight in [0,1)")
-            if cfg.config_version != 12:
+            if len(trial) not in (3, 4):
+                raise ValueError("Expected --feedback_test COMPLIANCE DELAY_MS DQ_WEIGHT [STIFFNESS_FACTOR]")
+            scale, delay_ms, weight = trial[:3]
+            stiffness = trial[3] if len(trial) == 4 else 1.
+            if not (0 <= scale <= 1.5 and delay_ms in (0., 5., 10., 15.) and 0 <= weight < 1 and 0 < stiffness < math.inf):
+                raise ValueError("Expected compliance in [0,1.5], delay 0/5/10/15 ms, dq weight in [0,1) and positive stiffness")
+            if cfg.config_version < 12:
                 go2w_config.enable_hardware_feedback(cfg)
             cfg.control.leg_drive.update(evaluation_scale=scale, evaluation_delay_steps=int(delay_ms / 5))
+            if len(trial) == 4 or cfg.config_version >= 13:
+                cfg.control.leg_drive["evaluation_stiffness"] = stiffness
             cfg.velocity_estimator["leg_velocity_filter"] = weight
         cfg.phase_guidance["randomize_reset"] = False
         cfg.control.armature_override = None
@@ -203,6 +208,12 @@ class Go2WEnv(LeggedRobot):
         from robot_gym.utils.helpers import class_to_dict
         from .evaluation.training_diagnostics import verify_resume_state
         state = verify_resume_state(runner, runner.checkpoint_path)
+        if self.cfg.config_version == 13:
+            runner.alg.training_drive = self.leg_drive
+            self.leg_drive.completed_updates = runner.alg.stage_counts.get("robust_updates", 0)
+            if self.leg_drive.completed_updates:
+                # Sample the first rollout from the restored curriculum as well.
+                self.reset()
         scales = class_to_dict(self.cfg.rewards.scales)
         expected = {k: v if k in self.cfg.rewards.discrete_reward_names else v * self.dt
                     for k, v in scales.items() if v}
