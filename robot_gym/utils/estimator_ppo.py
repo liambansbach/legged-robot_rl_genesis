@@ -62,6 +62,8 @@ class EstimatorPPO(PPO):
         self.budget_started = None
         self.training_drive = None
 
+    # Adapted from RSL-RL PPO.update, Copyright (c) 2021-2026 ETH Zurich and NVIDIA CORPORATION.
+    # The upstream BSD-3-Clause notice is reproduced in THIRD_PARTY_NOTICES.md.
     def _regularized_update(self):
         """Fixed-LR, feedforward PPO with one extra term before the joint backward pass."""
         if self.schedule != "fixed" or self.use_mixed_precision or self.normalize_advantage_per_mini_batch:
