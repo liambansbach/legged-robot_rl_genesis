@@ -377,10 +377,12 @@ class LeggedRobot(BaseTask):
         for field in ("stiffness", "damping", "frictionloss"):
             value = getattr(cfg, "passive_" + field)
             if value is not None:
-                if not np.isfinite(value) or value < 0:
+                passive = torch.tensor(self._expand_joint_cfg_value(value, field), device=self.device, dtype=torch.float)
+                if not passive.isfinite().all() or (passive < 0).any():
                     raise ValueError(f"Passive {field} must be finite and nonnegative")
-                shape = (self.num_envs, self.num_dof) if self.cfg.sim.batch_dofs_info else (self.num_dof,)
-                getattr(self.robot, "set_dofs_" + field)(torch.full(shape, value, device=self.device), self.joint_dof_idx)
+                if self.cfg.sim.batch_dofs_info:
+                    passive = passive.expand(self.num_envs, -1).contiguous()
+                getattr(self.robot, "set_dofs_" + field)(passive, self.joint_dof_idx)
 
     def _expand_joint_cfg_value(self, value, cfg_name):
         """Return one config value per joint while preserving scalar config behavior."""
@@ -668,8 +670,14 @@ class LeggedRobot(BaseTask):
         if self.cfg.domain_rand.push_robots:
             self._sample_pushes()
         # Genesis holds joint targets and recomputes PD forces at each physics step.
-        self._control_dofs(self.applied_actions)
-        for _ in range(self.cfg.control.decimation):
+        drive = getattr(self, "leg_drive", None)
+        if drive is None:
+            self._control_dofs(self.applied_actions)
+        else:
+            drive.set_targets(self, self.applied_actions)
+        for substep in range(self.cfg.control.decimation):
+            if drive is not None:
+                drive.apply(self, substep)
             self._apply_pushes()
             self.sim.step()
             if diagnostics is not None:

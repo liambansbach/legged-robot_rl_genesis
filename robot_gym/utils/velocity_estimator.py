@@ -83,9 +83,14 @@ class SensorHistory:
     def __init__(self, num_envs, spec, cfg, device, *, training=False):
         self.spec, self.cfg = spec, cfg
         self.indices = torch.tensor(spec["feature_indices"], device=device)
-        self.live = torch.tensor(spec["live_feature_indices"], device=device)
+        self.live = torch.tensor(spec["live_feature_indices"], dtype=torch.long, device=device)
         size = len(spec["feature_indices"])
         self.history = torch.zeros(num_envs, cfg["history_length"], size, device=device)
+        self.leg_weight = cfg.get("leg_velocity_filter", 0.)
+        if self.leg_weight:
+            start = next(f["start"] for f in spec["fields"] if f["name"] == "joint_velocity")
+            self.leg_dq = [start + i for i, name in enumerate(spec["feature_joint_order"])
+                           if not name.endswith("_foot_joint")]
         self.stress_fraction = cfg.get("training_stress_fraction", 0.) if training else 0.
         if not 0. <= self.stress_fraction <= 1.:
             raise ValueError("Training sensor stress fraction must be in [0, 1]")
@@ -136,6 +141,11 @@ class SensorHistory:
             if self.stressed is not None:
                 received = torch.where(self.stressed[:, None], self.delay[:, -2], received)
             received[:, self.live] = frame[:, self.live]
+            if self.leg_weight:
+                raw = received[:, self.leg_dq]
+                previous = self.history[:, -1, self.leg_dq]
+                received[:, self.leg_dq] = torch.where(fresh[:, None], raw,
+                    self.leg_weight * previous + (1. - self.leg_weight) * raw)
             self.history[advance] = torch.cat((self.history[advance, 1:], received[advance, None]), dim=1)
             self.history[fresh] = received[fresh, None]
             self.initial_frame[fresh] = received[fresh]

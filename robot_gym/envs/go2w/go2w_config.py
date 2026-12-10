@@ -410,6 +410,10 @@ class GO2WCfgPPO(LeggedRobotCfgPPO):
 
 
 def add_arguments(parser):
+    parser.add_argument("--hardware_feedback", nargs="?", const=.5, type=float, metavar="DQ_WEIGHT",
+                        help="Fine-tune a schema-11 pair on the measured drive and 5 ms delay grid, with optional leg velocity filtering (default 0.5)")
+    parser.add_argument("--feedback_test", nargs=3, type=float, metavar=("COMPLIANCE", "DELAY_MS", "DQ_WEIGHT"),
+                        help="Play/evaluate a Go2-W pair on a fixed drive response, target delay and leg velocity filter")
     parser.add_argument("--quiet_stand_filter", action="store_true",
                         help="Play/evaluate/export a full Go2-W pair with bounded leg-target smoothing at rest")
     parser.add_argument("--init_stage_from", metavar="CHECKPOINT.pt",
@@ -507,12 +511,14 @@ def restore_saved_config(saved):
                 setattr(result, key, values[key])
         return result
 
-    return (restore(GO2WCfg(), env, "env_cfg"),
-            restore(GO2WCfgPPO(), data["train_cfg"], "train_cfg"))
+    restored = restore(GO2WCfg(), env, "env_cfg")
+    if env["config_version"] >= 12:
+        restored.control.leg_drive = copy.deepcopy(env["control"]["leg_drive"])
+    return restored, restore(GO2WCfgPPO(), data["train_cfg"], "train_cfg")
 
 
 def critic_width(version):
-    if version not in (2, 3, 4, 5, 6, 7, 8, 9, 10, 11):
+    if version not in (2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12):
         raise ValueError("Go2-W training schema changed: use the checkpoint's historical source checkout; old rewards/critic inputs will not be replaced by current defaults")
     additional = len(CRITIC_RECOVERY_FIELDS) if version >= 6 else 0
     return 58 + len(CRITIC_REFERENCE_FIELDS) + additional
@@ -522,6 +528,25 @@ def validate_schema(saved):
     version = saved.get('config_version')
     dims = saved.get("env", {})
     width = critic_width(version)
+    if version == 12:
+        drive = saved["control"]["leg_drive"]
+        coefficients = drive["kcj"]
+        if (set(coefficients) != {"hip", "thigh", "calf"} or any(
+                len(row) != 3 or not all(math.isfinite(x) and x >= 0 for x in row) or row[1] == 0
+                for row in coefficients.values())):
+            raise ValueError("Invalid Go2-W drive stiffness, damping or inertia")
+        if (saved["sim"]["dt"] != .005 or saved["control"]["decimation"] != 4
+                or saved["domain_rand"]["action_delay_steps_range"] != [0, 0]
+                or not (saved.get("velocity_estimator") or {}).get("enabled")
+                or not 0 <= saved["velocity_estimator"]["leg_velocity_filter"] < 1
+                or not 0 <= drive["rigid_fraction"] <= 1
+                or not all(isinstance(step, int) and 0 <= step < 4
+                           for step in [*drive["delay_steps_range"], drive["evaluation_delay_steps"]])
+                or len(drive["delay_steps_range"]) != 2 or drive["delay_steps_range"][0] > drive["delay_steps_range"][1]
+                or not 0 <= drive["evaluation_scale"] < math.inf or len(drive["scale_range"]) != 2
+                or not 0 <= drive["scale_range"][0] <= drive["scale_range"][1] < math.inf
+                or not 0 < drive["torque_mean_s"] < math.inf):
+            raise ValueError("Invalid Go2-W hardware feedback or timing settings")
     if (dims.get("num_observations"), dims.get("num_actions"), dims.get("num_privileged_obs")) != (58, 16, width):
         raise ValueError(f"Go2-W schema {version} requires 58 actor inputs, 16 actions and num_privileged_obs={width}")
     clock = 'command_or_rolling_posture' if version >= 9 else (
@@ -564,8 +589,33 @@ def validate_schema(saved):
         raise ValueError("Go2-W saved schema and tracking precision kernel disagree")
 
 
+def enable_hardware_feedback(cfg):
+    if cfg.config_version != 11 or not cfg.velocity_estimator:
+        raise ValueError("Hardware feedback requires a schema-11 actor/estimator pair")
+    cfg.config_version = 12
+    cfg.control.leg_drive = dict(
+        # Stiffness [Nm/rad], damping [Nm·s/rad], effective inertia [kg·m²] in the fitted band.
+        kcj={"hip": [119.6252, 1.2833, 0.], "thigh": [337.0186, 1.7395, 0.],
+             "calf": [297.7573, 2.5954, .0193]}, torque_mean_s=.16,
+        scale_range=[.65, 1.], rigid_fraction=.2, delay_steps_range=[0, 2],
+        evaluation_scale=1., evaluation_delay_steps=1)
+    cfg.domain_rand.action_delay_steps_range = [0, 0]
+    cfg.control.passive_frictionloss = {**dict.fromkeys(LEG_JOINTS, 0.), **dict.fromkeys(WHEEL_JOINTS, .22)}
+    cfg.velocity_estimator.update(leg_velocity_filter=.5, training_stress_fraction=0.)
+
+
 def configure(env_cfg, train_cfg, args):
     """Select either the new truth stage or a full native training resume."""
+    if getattr(args, "feedback_test", None) is not None:
+        raise ValueError("--feedback_test is an evaluation setting")
+    weight = getattr(args, "hardware_feedback", None)
+    if weight is not None and env_cfg is not None:
+        if not args.resume:
+            raise ValueError("--hardware_feedback requires --resume with a native actor/estimator pair")
+        if not 0 <= weight < 1:
+            raise ValueError("Leg velocity filter weight must be in [0,1)")
+        enable_hardware_feedback(env_cfg)
+        env_cfg.velocity_estimator["leg_velocity_filter"] = weight
     if env_cfg is not None and args.estimator_init and env_cfg.config_version >= 11 and not env_cfg.velocity_estimator:
         from robot_gym.utils.velocity_estimator import default_config
         env_cfg.velocity_estimator = default_config()

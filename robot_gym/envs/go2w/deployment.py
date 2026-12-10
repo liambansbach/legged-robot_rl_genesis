@@ -51,7 +51,7 @@ def transfer_contract(env):
         armature = {"armature_groups": dr.armature_groups, "armature_kg_m2_by_group": dr.armature_range,
                     "armature_sampling": "one independent uniform draw per environment and joint family, fixed across resets"}
         assumptions = "Go2 identification prior for leg armature; Go2-W model prior for wheel armature. No local drive identification. Mass uncertainty scales base inertia proportionally."
-    return {
+    metadata = {
         "task": "go2w",
         "asset": {"file": env.urdf_reader.robot_file_name,
                   "sha256": sha256(env.urdf_reader.robot_file_path_absolute),
@@ -60,7 +60,9 @@ def transfer_contract(env):
         "nominal_armature_kg_m2": dict(env.cfg.control.armature),
         "nominal_passive_terms": {name: {"stiffness_Nm_per_rad": env.cfg.control.passive_stiffness,
                                           "damping_Nm_s_per_rad": env.cfg.control.passive_damping,
-                                          "frictionloss_Nm": env.cfg.control.passive_frictionloss} for name in env.joint_names},
+                                          "frictionloss_Nm": (env.cfg.control.passive_frictionloss[name]
+                                              if isinstance(env.cfg.control.passive_frictionloss, dict)
+                                              else env.cfg.control.passive_frictionloss)} for name in env.joint_names},
         "training_randomization": {**armature,
                                    "action_delay_policy_steps": list(env.cfg.domain_rand.action_delay_steps_range),
                                    "action_delay_ms": [1000 * env.dt * n for n in env.cfg.domain_rand.action_delay_steps_range]},
@@ -75,3 +77,15 @@ def transfer_contract(env):
                    **contact_solver_settings(env.sim.rigid_solver)},
         "assumptions": assumptions,
     }
+    if env.cfg.config_version >= 12:
+        drive = env.cfg.control.leg_drive
+        metadata["assumptions"] = ("Effective encoder compliance fitted to Go2-W 003 telemetry at 12–38 Hz. "
+                                   "Leg and wheel armatures retain the Go2 and Go2-W model priors. "
+                                   "Mass uncertainty scales base inertia proportionally.")
+        randomization = metadata["training_randomization"]
+        randomization["action_delay_physics_steps"] = list(drive["delay_steps_range"])
+        randomization["action_delay_ms"] = [1000 * env.cfg.sim.dt * n for n in drive["delay_steps_range"]]
+        metadata["simulated_leg_drive"] = dict(drive)
+        metadata["leg_velocity_filter"] = env.cfg.velocity_estimator["leg_velocity_filter"]
+        metadata["leg_velocity_filter_location"] = "Controller, once per policy tick before history append; first sample passes through."
+    return metadata

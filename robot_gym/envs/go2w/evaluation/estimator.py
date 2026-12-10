@@ -183,8 +183,11 @@ def evaluate_estimator(args):
     if args.comparison_checkpoint:
         declaration['comparison_checkpoint'] = str(Path(args.comparison_checkpoint).resolve())
         declaration['comparison_checkpoint_sha256'] = sha256(args.comparison_checkpoint)
-    write_json(out / 'screen_definition.json', declaration)  # Before examining outcomes.
     configure_nominal(cfg, args)
+    if cfg.config_version >= 12:
+        declaration.update(simulated_leg_drive=dict(cfg.control.leg_drive),
+                           leg_velocity_filter=cfg.velocity_estimator["leg_velocity_filter"])
+    write_json(out / 'screen_definition.json', declaration)  # Before examining outcomes.
     cfg.env.num_envs, cfg.env.episode_length_s = n, 40.
     cfg.env.capture_transitions = True
     cfg.env.capture_closed_loop = True
@@ -303,6 +306,7 @@ def evaluate_estimator(args):
                 histories = arrays.pop('histories')
                 np.savez_compressed(out / f'{name}.npz', histories=histories.reshape(-1, *histories.shape[2:]),
                                     quiet_stand_filter=filtered and source == 'estimated',
+                                    leg_velocity_filter=sensor_cfg.get('leg_velocity_filter', 0.),
                                     clock_mode=mode, posture_gate_rad=thresholds or [], **arrays)
                 print(f"Completed {name}: {len(histories)} ticks x {n} held-out episodes", flush=True)
             report['comparisons'][condition] = compare(list(report['results'][f'{condition}_truth'].values()),

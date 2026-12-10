@@ -9,16 +9,25 @@ import numpy as np
 
 
 class PolicyHistory:
-    def __init__(self, batch, length, features, live_indices):
+    def __init__(self, batch, length, features, live_indices, *, leg_dq_columns=(), leg_velocity_filter=0.):
         self.values = np.zeros((batch, length, features), dtype=np.float32)
         self.valid = np.zeros(batch, dtype=bool)
         self.live_indices = live_indices
+        self.leg_dq = list(leg_dq_columns)
+        self.leg_weight = leg_velocity_filter
+        if not 0 <= self.leg_weight < 1 or (self.leg_weight and not self.leg_dq):
+            raise ValueError("Expected a leg filter weight in [0,1) and the corresponding velocity columns")
 
     def reset(self, ids):
         self.valid[ids] = False
 
     def append(self, frame):
         frame = np.asarray(frame, dtype=np.float32)
+        if self.leg_weight:
+            frame = frame.copy()
+            raw = frame[:, self.leg_dq]
+            frame[:, self.leg_dq] = np.where(self.valid[:, None],
+                self.leg_weight * self.values[:, -1, self.leg_dq] + (1 - self.leg_weight) * raw, raw)
         self.values[:, :-1] = self.values[:, 1:].copy()
         self.values[:, -1] = frame
         self.values[~self.valid] = frame[~self.valid, None]

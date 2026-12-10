@@ -151,6 +151,17 @@ class Go2WEnv(LeggedRobot):
 
     @staticmethod
     def configure_evaluation(cfg, args):
+        if getattr(args, "hardware_feedback", None) is not None:
+            raise ValueError("--hardware_feedback is for training; use --feedback_test for replay")
+        trial = getattr(args, "feedback_test", None)
+        if trial is not None:
+            scale, delay_ms, weight = trial
+            if not (0 <= scale <= 1.25 and delay_ms in (0., 5., 10., 15.) and 0 <= weight < 1):
+                raise ValueError("Expected compliance in [0,1.25], delay 0/5/10/15 ms and dq weight in [0,1)")
+            if cfg.config_version != 12:
+                go2w_config.enable_hardware_feedback(cfg)
+            cfg.control.leg_drive.update(evaluation_scale=scale, evaluation_delay_steps=int(delay_ms / 5))
+            cfg.velocity_estimator["leg_velocity_filter"] = weight
         cfg.phase_guidance["randomize_reset"] = False
         cfg.control.armature_override = None
         cfg.control.quiet_stand_filter = getattr(args, "quiet_stand_filter", False)
@@ -408,6 +419,9 @@ class Go2WEnv(LeggedRobot):
 
     def _init_buffers(self):
         super()._init_buffers()
+        if self.cfg.config_version >= 12:
+            from .leg_drive import LegDrive
+            self.leg_drive = LegDrive(self, self.cfg.control.leg_drive)
         self.quiet_sensors = None
         if getattr(self.cfg.noise, 'quiet_trace', None):
             from pathlib import Path
@@ -749,6 +763,8 @@ class Go2WEnv(LeggedRobot):
             peak = self.hip_peak_load[env_ids].amax(0)
             duration = self.hip_loaded_ticks[env_ids].float().mean(0) * self.dt
         super().reset_idx(env_ids)
+        if getattr(self, 'leg_drive', None) is not None:
+            self.leg_drive.reset(self, env_ids)
         if hasattr(self, 'recovering'):
             for col, joint in enumerate(self.hip_indices):
                 leg = self.joint_names[joint].split('_')[0]
@@ -1041,12 +1057,17 @@ class Go2WEnv(LeggedRobot):
         return scale * cfg.noise.noise_level
 
     def measured_observations(self, clean):
+        sample = clean
+        drive = getattr(self, 'leg_drive', None)
+        if drive is not None:
+            sample = clean.clone()
+            sample[:, 12:24] += drive.state[..., 0] * self.obs_scales.dof_pos
+            sample[:, [24 + i for i in self.leg_action_indices]] += drive.state[..., 1] * self.obs_scales.dof_vel
         sensors = getattr(self, 'quiet_sensors', None)
         if sensors is None:
-            return super().measured_observations(clean)
-        sample = clean
+            return super().measured_observations(sample)
         if self.add_noise:
-            sample = sensors.observe(clean, self.common_step_counter, self.noise_scale_vec,
+            sample = sensors.observe(sample, self.common_step_counter, self.noise_scale_vec,
                                      self.obs_scales, self.cfg.noise.noise_level)
         history = getattr(self, 'sensor_history', None)
         if history is None:

@@ -79,6 +79,24 @@ The recovery screen runs matched truth and estimated inputs for a saved pair. Co
 
 The 003 hardware run showed alternating leg targets after a reverse-to-stop transition. The recorded ONNX policy, two reproducible input-filter variants and their replay results are available in the [Go2-W leg velocity comparison](../ressources/pretrained/go2w/go2w_003/README.md).
 
+## Fine-tune with measured drive feedback
+
+To start a hardware-feedback experiment from the native schema-11 actor/estimator run, set `$pair` to its checkpoint directory. The command restores the actor, estimator, critic, normalizers and optimizers. The new run saves its schema-12 settings. Subsequent resumes and replay use those settings directly.
+
+```powershell
+python -m robot_gym.scripts.train --task go2w --resume --load_run "$pair" --checkpoint 398 --estimator_stage finetune --hardware_feedback --experiment_name go2w_identified_drive --num_envs 384 --max_iterations 50 --training_seconds 20000 --seed 41 --logger tensorboard --headless
+```
+
+In this stage the leg PD reads an encoder offset and rate fitted to motor telemetry at 12–38 Hz. The offset obeys `J·x'' + c·x' + k·x = motor torque − slow torque` with a 0.16 s torque baseline. Genesis applies the resulting limited torque every 5 ms. The critic sees link motion and the actor sees the encoder response. The fit describes the moving drive under load. A separate link-angle measurement would be needed to identify the physical transmission.
+
+Each reset draws a target delay of 0, 5 or 10 ms for all motors. Twenty percent of episodes use rigid explicit leg PD. Other episodes scale compliance between 0.65 and 1 times the fitted response. Wheel-axis friction is 0.22 Nm. The phase clock, gains, armature distribution and PPO rewards come from the parent run. The estimator receives one sensor frame per policy tick on the default 003 path.
+
+Use `--hardware_feedback 0` with the same parent and seed to train on raw leg velocities. Give this run its own experiment name. The chosen weight is saved in both the new training configuration and the export contract.
+
+The ROS profile and training history apply the same external `leg_velocity_filter` of 0.5 to the twelve leg velocities before appending each 50 Hz frame. The first sample after reset passes through. The ONNX accepts this preprocessed history. In the portable NumPy helper, pass `leg_velocity_filter=0.5` and the twelve leg velocity columns to `PolicyHistory` when supplying raw frames. For recorded, already filtered histories, use the default weight of zero. The bounded stand filter is an independent action-side option selected at export. [Export and history contract](velocity_estimator.md#compare-and-export)
+
+For matched replay, add `--feedback_test 1 10 0.5` to the play or recovery-screen command for either the schema-11 parent or its schema-12 continuation. The arguments select the fraction of the fitted compliance, target delay in ms and weight on the previous filtered leg velocity. Use `--feedback_test 1 10 0` to measure the weights' sensitivity with raw input. Use `--feedback_test 0 0 0.5` for rigid explicit PD at zero delay.
+
 ## Training assumptions
 
 Schema 11 varies the action-rate and leg-effort costs with the correction and catch state. The estimator can train with a mixture of nominal and delayed sensor histories. The optional stand filter is applied at estimated inference and export.

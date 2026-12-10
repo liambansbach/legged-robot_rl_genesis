@@ -492,6 +492,9 @@ def evaluate_recovery(env, runner, args, out, *, actors=None):
                                     "Training recovery flags are reported separately. Final drift is the last second of "
                                     "horizontal travel including recovery, independent of the training flags.",
                   results={})
+    if env.cfg.config_version >= 12:
+        report.update(simulated_leg_drive=dict(env.cfg.control.leg_drive),
+                      leg_velocity_filter=env.cfg.velocity_estimator["leg_velocity_filter"])
     if rolling:
         report['step_definition'] = (
             "A loaded wheel unloads below 6 N for at least 40 ms, clears 8 mm and reloads above 8 N. "

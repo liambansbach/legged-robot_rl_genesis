@@ -79,6 +79,11 @@ def export_policy(runner, env, path, onnx=False, parity_histories=None):
                 tagged_clock = dict(clock_mode=mode, posture_gate_rad=phase.get('posture_gate_rad', []))
             if filtered:
                 tagged_clock['quiet_stand_filter'] = True
+            leg_weight = task_metadata.get('leg_velocity_filter', 0.)
+            if float(recording.get('leg_velocity_filter', 0.)) != leg_weight:
+                raise ValueError("Parity histories must use the exported policy's leg velocity filter")
+            if leg_weight:
+                tagged_clock['leg_velocity_filter'] = leg_weight
     path.mkdir(parents=True, exist_ok=True)
     actor = runner.alg.get_policy().as_jit().cpu().eval()
     policy = BoundedPolicy(
@@ -194,7 +199,9 @@ def export_policy(runner, env, path, onnx=False, parity_histories=None):
                 checkpoint_hash = hashlib.sha256(Path(runner.checkpoint_path).read_bytes()).hexdigest()
                 definition = summary.get('definition', {})
                 if (definition.get('checkpoint_sha256') == checkpoint_hash and
-                        bool(definition.get('quiet_stand_filter')) == bool(contract.get('quiet_stand_filter'))):
+                        bool(definition.get('quiet_stand_filter')) == bool(contract.get('quiet_stand_filter')) and
+                        definition.get('leg_velocity_filter', 0.) == contract.get('leg_velocity_filter', 0.) and
+                        definition.get('simulated_leg_drive') == contract.get('simulated_leg_drive')):
                     contract['simulation_screen'] = {key: summary[key] for key in
                         ('definition', 'comparisons', 'passed', 'qualification') if key in summary}
                     contract['simulation_screen']['metrics_sha256'] = hashlib.sha256(screen.read_bytes()).hexdigest()
