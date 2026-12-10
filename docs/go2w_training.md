@@ -77,6 +77,8 @@ python -m robot_gym.scripts.evaluate --task go2w --estimator_screen --load_run "
 
 The recovery screen runs matched truth and estimated inputs for a saved pair. Compare settling, independent corrective steps, falls and stop paths along with velocity RMS and bias. [Portable export](velocity_estimator.md#compare-and-export)
 
+The 003 hardware run showed alternating leg targets after a reverse-to-stop transition. The recorded ONNX policy, two reproducible input-filter variants and their replay results are available in the [Go2-W leg velocity comparison](../ressources/pretrained/go2w/go2w_003/README.md).
+
 ## Training assumptions
 
 Schema 11 varies the action-rate and leg-effort costs with the correction and catch state. The estimator can train with a mixture of nominal and delayed sensor histories. The optional stand filter is applied at estimated inference and export.
