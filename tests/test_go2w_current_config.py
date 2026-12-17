@@ -9,7 +9,7 @@ import torch
 
 from robot_gym.envs.base.legged_robot import LeggedRobot
 from robot_gym.envs.go2w.go2w_config import (
-    validate_training, joint_reference,
+    validate_training, joint_reference, action_limits,
     reference_geometry, SPAWN_CLEARANCE, restore_saved_config,
 )
 from robot_gym.envs.go2w.go2w_env import Go2WEnv, horizontal_push_force
@@ -58,10 +58,10 @@ class CurrentConfig(unittest.TestCase):
     def test_current_reward_list_and_removed_training_selectors(self):
         cfg, _, args = resolved()
         active = class_to_dict(cfg.rewards.scales)
-        expected = {'tracking_x', 'tracking_y', 'tracking_yaw', 'reference_pose', 'reference_height',
-            'orientation', 'phase_clearance', 'phase_support', 'wheel_corridor', 'insufficient_support',
+        expected = {'tracking_x', 'tracking_y', 'tracking_yaw', 'hip_alignment', 'reference_height',
+            'orientation', 'phase_clearance', 'phase_support', 'insufficient_support',
             'sensor_vertical_velocity', 'ang_vel_xy', 'wheel_rate_zero', 'contact_safety',
-            'normalized_effort', 'leg_action_rate', 'wheel_action_rate', 'lateral_wheel_scrub', 'stand_hip_effort',
+            'motor_load', 'action_excess', 'leg_action_rate', 'wheel_action_rate', 'lateral_wheel_scrub', 'positive_power',
             'dof_pos_limits', 'torque_limits', 'termination', 'straight_cross_track', 'straight_heading'}
         self.assertEqual(set(active), expected)
         self.assertTrue(all(active.values()))
@@ -77,7 +77,7 @@ class CurrentConfig(unittest.TestCase):
         training.actor.distribution_cfg['init_std'] = 1.
         self.assertEqual(second.init_state.default_joint_angles, joint_reference())
         self.assertEqual(second.commands.sampling['tier_probabilities'], [.8, .1, .1])
-        self.assertEqual(other.actor.distribution_cfg['init_std'], .4)
+        self.assertEqual(other.actor.distribution_cfg['init_std'], .6)
 
     def test_saved_config_is_authoritative_and_missing_fields_fail(self):
         import copy
@@ -87,6 +87,13 @@ class CurrentConfig(unittest.TestCase):
         restored, training = restore_saved_config(saved)
         self.assertEqual(class_to_dict(restored), saved['env_cfg'])
         self.assertEqual(class_to_dict(training), saved['train_cfg'])
+        original = copy.deepcopy(saved)
+        del original['env_cfg']['rewards']['scales']['action_excess']
+        self.assertEqual(class_to_dict(restore_saved_config(original)[0]), original['env_cfg'])
+        invalid = copy.deepcopy(saved)
+        invalid['env_cfg']['rewards']['scales']['action_excess'] = 1.
+        with self.assertRaisesRegex(ValueError, 'Action excess'):
+            restore_saved_config(invalid)
         old = copy.deepcopy(saved)
         old['env_cfg']['config_version'] = 1
         with self.assertRaisesRegex(ValueError, 'historical source checkout'):
@@ -149,7 +156,12 @@ class CurrentConfig(unittest.TestCase):
         saved = dict(env_cfg=class_to_dict(cfg), train_cfg=class_to_dict(train))
         old = saved['env_cfg']
         old['config_version'] = 4
-        del old['rewards']['quiet_stand_rate_multiplier'], old['rewards']['scales']['stand_hip_effort']
+        old['velocity_estimator'] = None
+        del old['control']['leg_drive'], old['control']['leg_target_limit_rad']
+        scales = old['rewards']['scales']
+        for name in ('motor_load', 'positive_power', 'hip_alignment', 'action_excess'):
+            del scales[name]
+        scales.update(normalized_effort=-.03, wheel_corridor=-.5, reference_pose=-.5)
         del old['rewards']['reference_pose']['rolling_hip_fraction']
         old['phase_observation_mode'] = 'command_demand'
         del old['phase_guidance']['posture_gate_rad']
@@ -172,7 +184,7 @@ class CurrentConfig(unittest.TestCase):
         old['rewards']['recovery']['relief_period_s'] = .8
         with self.assertRaisesRegex(ValueError, 'schema 5'):
             restore_saved_config(saved)
-        self.assertEqual(cfg.domain_rand.friction_range, [.6, 1.4])
+        self.assertEqual(cfg.domain_rand.friction_range, [.2, 1.4])
 
     def test_clipped_delayed_fixed_reference_offsets_and_reset_observation(self):
         env = sampler_fixture(3)
@@ -181,8 +193,8 @@ class CurrentConfig(unittest.TestCase):
         env.num_dof = 16
         env.default_dof_pos = torch.tensor([[cfg.init_state.default_joint_angles[n] for n in names]])
         env.action_scale = torch.tensor([cfg.control.action_scale[n] for n in names])
-        torch.testing.assert_close(env.action_scale, torch.tensor([.3, .35, .4, 18.] * 4))
-        self.assertEqual(cfg.normalization.clip_actions, 1.)
+        torch.testing.assert_close(env.action_scale, torch.tensor([.2, .25, .25, 6.] * 4))
+        env.action_limits = torch.tensor(action_limits(cfg, names))
         env.p_control_mask = torch.tensor([cfg.control.control_type[n] == 'P' for n in names])
         env.v_control_mask = ~env.p_control_mask
         env.position_control_mask = env.p_control_mask.float()
@@ -215,16 +227,16 @@ class CurrentConfig(unittest.TestCase):
         env.privileged_obs_buf = None
         env.rew_buf, env.reset_buf, env.extras = torch.zeros(3), torch.zeros(3), {}
         env.get_observations = lambda: env.obs_buf
-        for raw, expected in ((2., [1., 0., 0.]), (-2., [-1., 1., 0.]), (0., [0., -1., 1.]),
+        for raw, expected in ((12., [1., 0., 0.]), (-12., [-1., 1., 0.]), (0., [0., -1., 1.]),
                               (0., [0., 0., -1.])):
             env.step(torch.full((3, 16), raw))
             applied = torch.tensor(expected)[:, None]
             torch.testing.assert_close(env.robot.control_dofs_position.call_args.args[0],
-                nominal[:, env.p_control_mask] + applied * env.action_scale[env.p_control_mask])
+                nominal[:, env.p_control_mask] + applied * torch.tensor([.5, .75, .5] * 4))
             torch.testing.assert_close(env.robot.control_dofs_velocity.call_args.args[0],
-                applied.expand(-1, 4) * 18.)
+                applied.expand(-1, 4) * 20.)
             torch.testing.assert_close(env.default_dof_pos, nominal)
-        # Observations and the pose reward use that same nominal, not noisy reset positions.
+        # Observation offsets keep the same reference even with noisy resets.
         env.base_lin_vel = env.base_ang_vel = env.projected_gravity = torch.zeros(3, 3)
         env.commands_scale = torch.ones(3)
         env.obs_scales = cfg.normalization.obs_scales
@@ -235,9 +247,9 @@ class CurrentConfig(unittest.TestCase):
         env.compute_observations()
         self.assertEqual(env.obs_buf.shape, (3, 58))
         torch.testing.assert_close(env.obs_buf[:, 12:24], observed_error)
-        self.assertTrue((env._reward_reference_pose()[1:] > 0).all())
         env.dof_pos[:] = nominal
-        torch.testing.assert_close(env._reward_reference_pose(), torch.zeros(3))
+        env.compute_observations()
+        torch.testing.assert_close(env.obs_buf[:, 12:24], torch.zeros(3, 12))
 
     def test_signed_stand_templates_and_selective_reset_mix(self):
         torch.manual_seed(31)
@@ -447,17 +459,23 @@ class CurrentConfig(unittest.TestCase):
         self.assertEqual(env.cfg.domain_rand.push_interval_range_s, [5., 10.])
 
 
-    def test_fresh_state_and_unchanged_optimization_contract(self):
+    def test_joint_optimization_starts_without_a_parent(self):
         cfg, train, args = resolved()
         self.assertIsNone(getattr(args, 'resolved_checkpoint', None))
         self.assertFalse(train.runner.resume)
         for key in ('load_run', 'checkpoint', 'resume_path', 'checkpoint_load_cfg'):
             self.assertIsNone(getattr(train.runner, key))
-        self.assertEqual((cfg.env.num_envs, train.runner.num_steps_per_env, train.runner.max_iterations), (4096, 64, 2000))
+        self.assertEqual((cfg.env.num_envs, train.runner.num_steps_per_env, train.runner.max_iterations), (4096, 32, 1600))
         self.assertEqual((train.algorithm.schedule, train.algorithm.learning_rate, train.algorithm.gamma,
-                          train.algorithm.lam, train.algorithm.entropy_coef), ('fixed', 1e-4, .995, .95, .003))
-        self.assertEqual(train.actor.distribution_cfg['init_std'], .4)
-        self.assertEqual(train.actor.distribution_cfg['std_range'], [.1, .7])
+                          train.algorithm.lam, train.algorithm.entropy_coef), ('adaptive', 1e-3, .99, .95, .005))
+        self.assertEqual(train.actor.distribution_cfg['init_std'], .6)
+        self.assertEqual(train.actor.distribution_cfg['std_range'], [.05, 1.])
+        self.assertEqual(cfg.velocity_estimator['stage'], 'joint')
+        self.assertEqual(cfg.velocity_estimator['leg_velocity_filter'], 0.)
+        self.assertEqual(cfg.env.episode_length_s, 40.)
+        self.assertEqual(cfg.domain_rand.action_delay_steps_range, [0, 0])
+        self.assertEqual(cfg.control.leg_drive['delay_steps_range'], [0, 4])
+        self.assertEqual(cfg.terrain.spawn_fractions, [.85, .05, .1])
 
 
 class CommandEnvelope(unittest.TestCase):

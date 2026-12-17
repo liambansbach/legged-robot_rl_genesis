@@ -655,8 +655,9 @@ class LeggedRobot(BaseTask):
         diagnostics = getattr(self, "physics_diagnostics", None)
         if diagnostics is not None:
             diagnostics.begin_step(actions)
-        clip_actions = self.cfg.normalization.clip_actions
-        self.actions = torch.clip(actions, -clip_actions, clip_actions).to(self.device)
+        clip_actions = getattr(self, "action_limits", self.cfg.normalization.clip_actions)
+        self.requested_actions = actions.to(self.device)
+        self.actions = torch.clip(self.requested_actions, -clip_actions, clip_actions)
 
         # newest policy action at index 0, older actions shifted back
         self.action_history = torch.roll(self.action_history, shifts=1, dims=1)
@@ -679,6 +680,8 @@ class LeggedRobot(BaseTask):
             if drive is not None:
                 drive.apply(self, substep)
             self._apply_pushes()
+            if diagnostics is not None and hasattr(diagnostics, "before_substep"):
+                diagnostics.before_substep()
             self.sim.step()
             if diagnostics is not None:
                 diagnostics.after_substep()
@@ -1266,7 +1269,11 @@ class LeggedRobot(BaseTask):
                 self.reward_scales.pop(key)
             elif key not in getattr(self.cfg.rewards, "discrete_reward_names", ()):
                 self.reward_scales[key] *= self.dt
-        # prepare list of functions
+        # Replay never evaluates a reward. In particular it must not depend on
+        # discontinued training-only objectives in a saved controller.
+        if getattr(self.cfg.env, "play_mode", False):
+            self.episode_sums = {}
+            return
         self.reward_functions = []
         self.reward_names = []
         for name, scale in self.reward_scales.items():

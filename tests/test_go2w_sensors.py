@@ -45,6 +45,32 @@ class SensorTests(unittest.TestCase):
         torch.testing.assert_close(moving[:, :3], common[:, :3])
         torch.testing.assert_close(moving[:, 40:], common[:, 40:])
 
+    def test_session_dq_restores_motor_means_without_filtering(self):
+        from pathlib import Path
+        from robot_gym.envs.go2w.go2w_config import GO2WCfg
+        from robot_gym.envs.go2w.sensors import QuietSensors
+
+        cfg = GO2WCfg()
+        path = Path(URDFReader(MEASURED_URDF).robot_file_path_absolute).parent.parent / cfg.noise.quiet_trace
+        with np.load(path) as trace:
+            ticks = len(trace['incident_dq'])
+            means = np.stack([trace[s + '_dq'].mean(axis=0) for s in ('incident', 'june', 'july')])
+        sensor = QuietSensors(path, cfg.asset.joint_names, 3 * ticks, 'cpu', session_dq_bias=True)
+        sensor.session[:] = torch.arange(3).repeat_interleave(ticks)
+        sensor.offset[:] = torch.arange(ticks).repeat(3)
+        clean = torch.zeros(3 * ticks, 58)
+        scales = cfg.normalization.obs_scales
+        def acquire(level):
+            return sensor.observe(clean, 0, torch.zeros(58), scales, level)[:, 24:40]
+        measured = acquire(1.)
+        slots = [3, 4, 5, 13, 0, 1, 2, 12, 9, 10, 11, 15, 6, 7, 8, 14]
+        torch.testing.assert_close(measured.reshape(3, ticks, 16).mean(dim=1),
+                                   torch.from_numpy(means[:, slots]) * scales.dof_vel)
+        # A change in the true velocity is visible in full on this very sample.
+        clean[:, 24:40] = 2.
+        torch.testing.assert_close(acquire(1.), measured + 2.)
+        torch.testing.assert_close(acquire(0.), clean[:, 24:40])
+
     def test_velocity_noise_is_cached_selective_and_excluded_from_labels_and_critic(self):
         from pathlib import Path
         from robot_gym.envs.go2w.sensors import QuietSensors
@@ -68,7 +94,11 @@ class SensorTests(unittest.TestCase):
         env._recovery_critic_features = lambda: torch.zeros(env.num_envs, 9)
         cfg = env.cfg.noise
         path = Path(URDFReader(MEASURED_URDF).robot_file_path_absolute).parent.parent / cfg.quiet_trace
-        sensor = env.quiet_sensors = QuietSensors(path, env.joint_names, env.num_envs, 'cpu', cfg.velocity_input_error)
+        # Older truth actors injected velocity noise. The concurrent estimator
+        # instead predicts this input from noisy proprioception.
+        self.assertIsNone(cfg.velocity_input_error)
+        error_model = {'episode_bias': [.032, .023, .032], 'tick_noise': [.015, .008, .008]}
+        sensor = env.quiet_sensors = QuietSensors(path, env.joint_names, env.num_envs, 'cpu', error_model)
         self.assertTrue((sensor.bias_limit > sensor.noise_limit).all())
         env.sensor_history = SensorHistory(env.num_envs, env.velocity_estimator_spec(), default_config(), 'cpu')
         sensor.reset(env.all_env_ids, 0)
@@ -145,10 +175,10 @@ class SensorTests(unittest.TestCase):
         actor = SimpleNamespace(get_output_log_prob=lambda actions: log_prob_result,
                                 get_kl_divergence=divergence, output_distribution_params=(mean, torch.ones_like(mean)))
         alg = SimpleNamespace(actor=actor, act=lambda obs: None, process_env_step=lambda *args: None,
-                              update=lambda: None, clip_param=.2,
+                              update=lambda: None, clip_param=.2, schedule='fixed',
                               storage=SimpleNamespace(mini_batch_generator=lambda: iter([batch])))
         diagnostic = TrainingDiagnostics.__new__(TrainingDiagnostics)
-        diagnostic.measured_kl, diagnostic.kl, diagnostic.ppo_clip = [], [], []
+        diagnostic.measured_kl, diagnostic.kl, diagnostic.ppo_clip, diagnostic.original_clip = [], [], [], []
         diagnostic.current_batch = None
         diagnostic.install(alg)
         rng = torch.get_rng_state().clone()

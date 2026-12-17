@@ -393,12 +393,10 @@ def evaluate(args):
     if args.comparison_checkpoint:
         if not screen or args.velocity_source != "truth":
             raise ValueError("Paired screens require recovery_screen or rolling_transitions and --velocity_source truth")
-        from ..go2w_config import stage_parent
+        from .diagnostics import comparison_actor
         actors = {}
         for label, path in (("truth", checkpoint), ("comparison_truth", args.comparison_checkpoint)):
-            actor = stage_parent(path)
-            actor.pop("state")  # Training-only initialization description.
-            actors[label] = actor
+            actors[label] = comparison_actor(path, cfg)
     out = Path(args.output)
     if out.exists() and any(out.iterdir()):
         raise ValueError(f"Refusing to overwrite evaluation evidence: {out}")
@@ -523,6 +521,8 @@ def evaluate(args):
                     [state["base_lin_vel"][:, :2], state["base_ang_vel"][:, 2:3]], dim=1
                 )
                 wheels = env.wheel_action_indices
+                wheel_bounds = (env.action_limits[wheels] if hasattr(env, "action_limits")
+                                else cfg.normalization.clip_actions)
                 foot_body = transform_by_quat(
                     (state["foot_pos"] - state["base_pos"][:, None]).reshape(-1, 3),
                     inv_quat(state["base_quat"])[:, None]
@@ -595,7 +595,7 @@ def evaluate(args):
                         .square()
                         .mean(dim=1, keepdim=True),
                         state["base_pos"][:, :2],
-                        (state["actions"][:, wheels].abs() >= 0.99)
+                        (state["actions"][:, wheels].abs() >= 0.99 * wheel_bounds)
                         .float()
                         .mean(dim=1, keepdim=True),
                     ],
@@ -673,7 +673,7 @@ def evaluate(args):
                 env.leg_action_indices,
                 env.torque_limits.cpu().numpy(),
                 env.default_dof_pos[0].cpu().numpy(),
-                env.action_scale.cpu().numpy().reshape(-1),
+                (env.action_scale * getattr(env, "action_limits", cfg.normalization.clip_actions)).cpu().numpy().reshape(-1),
             )
             if name in {"vy_-0.1", "vy_0.1", "vy_-0.25", "vy_0.25"}:
                 metrics["lateral"] = lateral_metrics(

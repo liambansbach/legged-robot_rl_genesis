@@ -254,6 +254,24 @@ class InferenceTests(unittest.TestCase):
         self.assertIsNone(a['leg_target_slew_rms_rad_s'])
         self.assertIsNone(a['leg_target_second_difference_rms_rad'])
 
+    def test_effort_meter_integrates_positive_work_and_substep_torque_squares(self):
+        from robot_gym.envs.go2w.evaluation.recovery import EffortMeter
+        force = torch.tensor([[2., -2., 4., 1.]])
+        velocity = torch.tensor([[1., 1., 0., 0.]])
+        env = SimpleNamespace(
+            joint_names=["FL_" + j + "_joint" for j in ("hip", "thigh", "calf", "foot")],
+            dof_vel=torch.zeros_like(force), joint_dof_idx=list(range(4)),
+            cfg=SimpleNamespace(control=SimpleNamespace(decimation=4), sim=SimpleNamespace(dt=.005)),
+            robot=SimpleNamespace(get_dofs_control_force=lambda _: force, get_dofs_velocity=lambda _: velocity))
+        meter = EffortMeter(env)
+        meter.begin_step(None)
+        for _ in range(4):
+            meter.before_substep()
+            meter.after_substep()
+        # First substep has half the positive hip speed. Braking cannot cancel positive work.
+        self.assertAlmostEqual(meter.capture()["positive_work_j"].item(), .035)
+        self.assertAlmostEqual(meter.capture()["leg_load_nm2"].item(), 6.)
+
     def test_recovery_screen_counts_cross_segment_steps_and_censors_a_fall(self):
         from robot_gym.envs.go2w.evaluation.recovery import case_metrics
         n = 40
@@ -294,8 +312,12 @@ class InferenceTests(unittest.TestCase):
         env = SimpleNamespace(hip_indices=[0, 4, 8, 12], wheel_action_indices=[3, 7, 11, 15],
                               leg_action_indices=[i for i in range(16) if i % 4 != 3],
                               default_dof_pos=torch.zeros(1, 16), action_scale=torch.ones(1, 16), dt=.02,
-                              cfg=SimpleNamespace(rewards=SimpleNamespace(recovery=limits)))
+                              cfg=SimpleNamespace(rewards=SimpleNamespace(recovery=limits), normalization=SimpleNamespace(clip_actions=1.)))
+        env.action_limits = torch.tensor([2.5, 3., 2., 20./6.] * 4)
+        data["raw_actions"][:, 0, 3] = 2.
+        data["raw_actions"][1, 0, 3] = 20./6.
         result = case_metrics(data, env, 0, dict(q=np.zeros((1, 16)), pos=np.zeros((1, 3))))
+        self.assertAlmostEqual(result["takeover"]["any_wheel_clipped_fraction"], .1)
         self.assertEqual(result['takeover']['completed_zero_command_steps'], 1)
         self.assertEqual(result['takeover']['posture_correction_steps'], 1)
         self.assertEqual(result['takeover']['missed_swing_windows'], 1)
@@ -319,7 +341,11 @@ class InferenceTests(unittest.TestCase):
         self.assertFalse(result['stand_outcome']['settled_at_end'])
 
         data['commands'][11, 0, 1] = .25  # Command changed exactly at recontact.
+        env.action_limits = torch.tensor([2.5, 3., 2., 20./6.] * 4)
+        data["raw_actions"][:, 0, 3] = 2.
+        data["raw_actions"][1, 0, 3] = 20./6.
         result = case_metrics(data, env, 0, dict(q=np.zeros((1, 16)), pos=np.zeros((1, 3))))
+        self.assertAlmostEqual(result["takeover"]["any_wheel_clipped_fraction"], .1)
         self.assertEqual(result['takeover']['completed_steps'], 1)
         self.assertEqual(result['takeover']['completed_zero_command_steps'], 0)
         self.assertIsNone(result['takeover']['median_step_hip_error_reduction_rad'])
@@ -327,10 +353,18 @@ class InferenceTests(unittest.TestCase):
         data['failure'][-1] = data['fallen'][-1] = 0
         data['dof_pos'][20:, 0, 0] = .08
         data['recovering'][20:] = True  # Task-specific training latch must not affect the fixed screen.
+        env.action_limits = torch.tensor([2.5, 3., 2., 20./6.] * 4)
+        data["raw_actions"][:, 0, 3] = 2.
+        data["raw_actions"][1, 0, 3] = 20./6.
         result = case_metrics(data, env, 0, dict(q=np.zeros((1, 16)), pos=np.zeros((1, 3))))
+        self.assertAlmostEqual(result["takeover"]["any_wheel_clipped_fraction"], .1)
         self.assertFalse(result['stand_outcome']['settled_at_end'])
         data['ground_normal_z'][20:] = np.cos(np.deg2rad(4))
+        env.action_limits = torch.tensor([2.5, 3., 2., 20./6.] * 4)
+        data["raw_actions"][:, 0, 3] = 2.
+        data["raw_actions"][1, 0, 3] = 20./6.
         result = case_metrics(data, env, 0, dict(q=np.zeros((1, 16)), pos=np.zeros((1, 3))))
+        self.assertAlmostEqual(result["takeover"]["any_wheel_clipped_fraction"], .1)
         self.assertTrue(result['stand_outcome']['settled_at_end'])
         self.assertAlmostEqual(result['release']['final_hip_error_rad'][0], .08)
 

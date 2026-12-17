@@ -21,6 +21,58 @@ def registered_config():
 
 
 class PhaseTests(unittest.TestCase):
+    def test_stalled_clock_retries_once_and_matches_portable_state(self):
+        import numpy as np
+        from robot_gym.envs.go2w.phase import posture_clock_state
+        from robot_gym.utils.deployment_history import posture_phase_features
+        mode = 'command_or_rolling_posture'
+        cfg = dict(registered_config()[0].phase_guidance, observation_mode=mode, posture_retry_s=1.5)
+        state = torch.tensor([[0., 80., 0., 0.]]).repeat(4, 1)
+        portable = state.numpy().copy()
+        hits = []
+        for tick in range(340):
+            cmd, hip = torch.zeros(4, 3), torch.full((4, 4), .075)
+            phase = torch.full((4,), (tick % 40) / 40.)
+            if tick == 70:
+                cmd[1, 0] = .01
+            if tick == 20:
+                hip[2] = .074
+            if tick == 90:
+                cmd[0, 0] = .1  # Rolling cannot release the latch.
+                cmd[3, 2] = .2  # A regular gait can.
+            if 280 <= tick < 300:
+                hip[0] = .045
+            actual = posture_clock_state(phase, cmd, hip, state, cfg, .02, mode)
+            torch.testing.assert_close(actual, posture_clock_state(phase, cmd, hip, state, cfg, .02, mode))
+            _, portable = posture_phase_features(phase.numpy(), cmd.numpy(), hip.numpy(), portable, cfg, .02)
+            np.testing.assert_allclose(actual.numpy(), portable, atol=1e-6)
+            hits.extend((tick, i) for i in torch.where((state[:, 3] < 75) & (actual[:, 3] == 75))[0].tolist())
+            if tick == 74:
+                self.assertEqual(actual[0].tolist(), [1., 1., 0., 75.])
+            if tick == 299:
+                self.assertEqual(actual[0, 1:].tolist(), [0., 20., 0.])
+            state = actual
+        self.assertEqual(hits, [(74, 0), (74, 3), (95, 2), (145, 1), (245, 3)])
+
+
+    def test_longer_correction_window_preserves_rearm_and_has_a_finite_cutoff(self):
+        from robot_gym.envs.go2w.phase import posture_clock_state
+        guidance = registered_config()[0].phase_guidance
+        phase = torch.zeros(1)
+        cmd = torch.zeros(1, 3)
+        hip = torch.full((1, 4), .12)
+        def step(previous, error, ticks=None):
+            return posture_clock_state(phase, cmd, error, previous, guidance, .02,
+                                       correction_limit_ticks=ticks)
+        expired = torch.tensor([[0., 80., 0.]])
+        self.assertEqual(step(expired, hip)[0, 0].item(), 0.)
+        self.assertEqual(step(expired, hip, 160)[0, 0].item(), 1.)
+        stopped = torch.tensor([[0., 160., 0.]])
+        self.assertEqual(step(stopped, hip, 160)[0, 0].item(), 0.)
+        for _ in range(20):
+            stopped = step(stopped, torch.zeros_like(hip), 160)
+        self.assertEqual(stopped[0, 1].item(), 0.)
+        self.assertEqual(step(stopped, hip, 160)[0, 0].item(), 1.)
 
     def test_measured_clock_completion_rearm_timeout_and_portable_parity(self):
         import numpy as np

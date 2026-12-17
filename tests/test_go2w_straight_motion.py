@@ -201,7 +201,7 @@ class StraightMotionTests(unittest.TestCase):
         env = sampler_fixture(1)
         env.reward_scales = class_to_dict(env.cfg.rewards.scales)
         env._prepare_reward_function()
-        self.assertAlmostEqual(env.reward_scales['tracking_yaw'], .016)
+        self.assertAlmostEqual(env.reward_scales['tracking_yaw'], .02)
         self.assertAlmostEqual(env.reward_scales['straight_cross_track'], -.13 * env.dt)
         self.assertAlmostEqual(env.reward_scales['straight_heading'], -.15 * env.dt)
         self.assertEqual(env.reward_scales['termination'], -5.)
@@ -228,7 +228,7 @@ class StraightMotionTests(unittest.TestCase):
         scripted = torch.jit.script(actor.as_jit().eval())
         torch.testing.assert_close(scripted(policy), actor(obs))
         self.assertEqual(actor.as_onnx(False).get_dummy_inputs()[0].shape, (1, 58))
-        torch.testing.assert_close(actor.distribution.log_std_param.exp(), torch.full((16,), .4))
+        torch.testing.assert_close(actor.distribution.log_std_param.exp(), torch.full((16,), .6))
 
     def test_persistent_reference_has_no_push_or_rollout_dependency(self):
         ref, p, q, cmd = reference([[0, .3, 0]])

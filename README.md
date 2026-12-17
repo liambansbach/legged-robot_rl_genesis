@@ -19,7 +19,7 @@ Dodo balances on two legs, Unitree Go2 walks on four, and Go2-W has a wheel at t
 | --- | --- | --- | --- |
 | Dodo | Biped | 36 → 8 | [Dodo walking](ressources/pretrained/dodo/dodo_walking/README.md) |
 | Go2 | Quadruped | 48 → 12 | [Go2 walking](ressources/pretrained/go2/go2_walking/README.md) |
-| Go2-W | Wheeled quadruped | 58 → 16 | [Go2-W locomotion](ressources/pretrained/go2w/go2w_locomotion/README.md) |
+| Go2-W | Wheeled quadruped | 58 → 16 | [Go2-W locomotion](ressources/pretrained/go2w/go2w_locomotion/README.md) · [B1599 simulation candidate](ressources/pretrained/go2w/go2w_b1599/README.md) |
 
 **Dodo in simulation**
 
@@ -110,7 +110,11 @@ python -m robot_gym.scripts.play --task dodo --load_run "$pretrained/dodo/dodo_w
 python -m robot_gym.scripts.play --task go2 --load_run "$pretrained/go2/go2_walking" --checkpoint 1499 --manual_control
 
 python -m robot_gym.scripts.play --task go2w --load_run "$pretrained/go2w/go2w_locomotion/checkpoint" --checkpoint 2197 --velocity_source estimated --manual_control
+
+python -m robot_gym.scripts.play --task go2w --load_run "$pretrained/go2w/go2w_b1599/checkpoint" --checkpoint 1599 --velocity_source estimated --terrain plane --manual_control
 ```
+
+The [B1599 export](ressources/pretrained/go2w/go2w_b1599/README.md) uses per-joint bounds and unfiltered joint speeds. Its stopping distances exceeded the comparison tolerance under sensor stress. Use it for simulation and controller integration tests.
 
 Click the small keyboard window to give it focus. You can combine movement keys.
 
@@ -219,6 +223,6 @@ legged-robot_rl_genesis/
 2. Subclass `LeggedRobotCfg` and `LeggedRobotCfgPPO`. Define the reference pose, motor limits, PD gains, observation dimensions and reward scales. Uniform gains can be scalars. The default speed limits come from the URDF. [Go2 configuration](robot_gym/envs/go2/go2_config.py)
 3. Use `LeggedRobot` for standard locomotion, or subclass it for robot-specific rewards and state. `BaseTask` provides the Genesis lifecycle and batched RSL-RL interface. Register the task and its config classes with `task_registry.register("my_robot", MyEnv, MyCfg, MyCfgPPO)`. [Dodo example](robot_gym/envs/dodo/dodo_env.py) · [Task registration](robot_gym/envs/__init__.py)
 
-Train, replay and export use the same commands across tasks. Nominal evaluation and estimator comparison are available for the built-in tasks. Go2-W also supports actor warm-starts and screens for recovery and transitions from stepping to rolling. [Go2-W training and evaluation](docs/go2w_training.md) · [Optional estimator](docs/velocity_estimator.md)
+Train, replay and export use the same commands across tasks. Nominal evaluation and estimator comparison are available for the built-in tasks. Go2-W trains its velocity estimator from the first rollout. Its evaluation measures recovery, mechanical work and transitions from stepping to rolling. [Go2-W training and evaluation](docs/go2w_training.md) · [Optional estimator](docs/velocity_estimator.md)
 
 For source attribution, asset provenance and unresolved permissions, see the [third-party notices](THIRD_PARTY_NOTICES.md). For questions about the project, contact [Liam Bansbach](mailto:liam.bansbach@tum.de).

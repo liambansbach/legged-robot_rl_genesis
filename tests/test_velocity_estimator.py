@@ -11,7 +11,7 @@ import torch
 from tensordict import TensorDict
 from rsl_rl.algorithms import PPO
 
-from robot_gym.envs.go2w.go2w_config import GO2WCfg, GO2WCfgPPO, restore_saved_config, joint_reference
+from robot_gym.envs.go2w.go2w_config import GO2WCfg, GO2WCfgPPO, action_limits, restore_saved_config, joint_reference
 from robot_gym.envs.go2w.go2w_env import Go2WEnv
 from robot_gym.envs.go2w.go2w_symmetry import mirror_observations
 from robot_gym.utils.helpers import class_to_dict
@@ -27,6 +27,7 @@ def fake_env(n=4):
         obs_scales=SimpleNamespace(lin_vel=2., ang_vel=.25, dof_pos=1., dof_vel=.05),
         commands_scale=torch.tensor([2., 2., .25]), dt=.02)
     env.spec = Go2WEnv.velocity_estimator_spec(env)
+    env.action_limits = torch.tensor(action_limits(env.cfg, env.joint_names))
     env.num_privileged_obs = env.cfg.env.num_privileged_obs
     return env
 
@@ -44,41 +45,62 @@ def algorithm(stage='warmup'):
     cfg['algorithm'].update(class_name='robot_gym.utils.estimator_ppo:EstimatorPPO',
         estimator_config=c, estimator_spec=env.spec, observation_limit=100.,
         num_learning_epochs=1, num_mini_batches=1)
+    if stage == 'joint':
+        cfg['algorithm'].update(schedule='adaptive', learning_rate=1e-3, desired_kl=.01, num_learning_epochs=2)
     alg = PPO.construct_algorithm(obs, env, cfg, 'cpu')
     alg.train_mode()
     return env, obs, alg
 
 
 class VelocityEstimatorTests(unittest.TestCase):
-    def test_leg_regularization_matches_native_ppo_at_zero_and_changes_actor_at_positive_weight(self):
-        def experiment(coefficient):
-            torch.manual_seed(431)
-            _, obs, alg = algorithm('finetune')
-            alg.start_stage()
-            if coefficient is not None:
-                alg.estimator_config["leg_gradient_coef"] = coefficient
-            with torch.inference_mode():
-                for _ in range(2):
-                    alg.act(obs)
-                    alg.process_env_step(obs, torch.randn(4), torch.zeros(4), {})
-                    obs = obs.apply(torch.randn_like)
-                alg.compute_returns(obs)
-            metrics = alg.update()
-            return alg, metrics
-
-        native, baseline = experiment(None)
-        zero, control = experiment(0.)
-        regularized, penalized = experiment(1.)
-        for key in ("value", "surrogate", "entropy", "symmetry"):
-            self.assertAlmostEqual(baseline[key], control[key], places=5)
-        for key in ("actor_state_dict", "critic_state_dict", "optimizer_state_dict"):
-            torch.testing.assert_close(native.save()[key], zero.save()[key])
-        torch.testing.assert_close(native.estimator.state_dict(), zero.estimator.state_dict())
-        torch.testing.assert_close(native.estimator_optimizer.state_dict(), zero.estimator_optimizer.state_dict())
-        self.assertGreater(control["leg_gradient_penalty"], 0.)
-        self.assertEqual(penalized["leg_gradient_penalty"], control["leg_gradient_penalty"])
-        self.assertFalse(torch.equal(zero.actor.mlp[0].weight, regularized.actor.mlp[0].weight))
-        self.assertEqual(regularized.save()["velocity_estimator"]["counters"]["robust_updates"], 1)
+    def test_joint_uses_measured_inputs_and_restores_both_optimizers(self):
+        torch.manual_seed(431)
+        env, obs, alg = algorithm('joint')
+        alg.start_stage()
+        self.assertEqual(alg.schedule, "adaptive")
+        self.assertEqual(alg.learning_rate, 1e-3)
+        fields = {f["name"]: slice(f["start"], f["stop"]) for f in env.spec["fields"]}
+        std = alg.estimator.feature_std
+        torch.testing.assert_close(std[fields["leg_position_offset"]], torch.full((12,), .25))
+        speeds = torch.tensor([6. if name.endswith("_foot_joint") else 2. for name in env.joint_names])
+        torch.testing.assert_close(std[fields["joint_velocity"]], speeds * env.obs_scales.dof_vel)
+        before = copy.deepcopy(alg.save())
+        alg.training_drive = SimpleNamespace(metrics=None, completed_updates=0)
+        errors = []
+        with torch.inference_mode():
+            for _ in range(2):
+                obs['policy'].fill_(99.)
+                expected, estimate = alg.velocity_input(obs['estimator_history'])
+                obs['velocity_target'][:, 1] = estimate[:, 1] + .2
+                errors.append(estimate - obs['velocity_target'])
+                alg.act(obs)
+                torch.testing.assert_close(alg.transition.observations['policy'], expected)
+                torch.testing.assert_close(alg.transition.observations['critic'], obs['critic'])
+                alg.process_env_step(obs, torch.randn(4), torch.zeros(4), {})
+                obs = obs.apply(torch.randn_like)
+            alg.compute_returns(obs)
+        self.assertEqual(alg.samples, [])
+        metrics = alg.update()
+        self.assertAlmostEqual(metrics["estimator_bias_y"], -.2, places=5)
+        self.assertAlmostEqual(metrics["estimator_rmse_x"], float(torch.cat(errors)[:, 0].square().mean().sqrt()), places=5)
+        self.assertEqual(alg.stage_counts, dict(joint_updates=1, supervised_steps=1))
+        self.assertEqual(alg.training_drive.completed_updates, 1)
+        self.assertEqual(int(alg.actor.obs_normalizer.count), 8)
+        self.assertEqual(int(alg.critic.obs_normalizer.count), 8)
+        self.assertFalse(torch.equal(alg.estimator.network[0].weight, before['velocity_estimator']['model']['network.0.weight']))
+        self.assertFalse(torch.equal(alg.actor.mlp[0].weight, before['actor_state_dict']['mlp.0.weight']))
+        saved = alg.save()
+        # A non-default adaptive rate must survive start_stage() on resume.
+        saved['optimizer_state_dict']['param_groups'][0]['lr'] = .000123
+        _, _, resumed = algorithm('joint')
+        resumed.load(saved)
+        resumed.start_stage()
+        self.assertEqual(resumed.learning_rate, .000123)
+        self.assertEqual(resumed.schedule, 'adaptive')
+        restored = resumed.save()
+        assert_frozen_parent(saved, restored)
+        for key in ("model", "optimizer", "counters"):
+            torch.testing.assert_close(restored["velocity_estimator"][key], saved["velocity_estimator"][key])
 
     def test_training_timing_profiles_hold_sensors_and_keep_controller_fields_live(self):
         torch.manual_seed(19)
@@ -123,7 +145,9 @@ class VelocityEstimatorTests(unittest.TestCase):
         torch.set_num_threads(2)
 
     def test_old_saved_config_stays_disabled(self):
-        saved = dict(env_cfg=class_to_dict(GO2WCfg()), train_cfg=class_to_dict(GO2WCfgPPO()))
+        import yaml
+        checkpoint = Path(__file__).resolve().parents[1] / "ressources/pretrained/go2w/go2w_locomotion/checkpoint"
+        saved = yaml.safe_load((checkpoint / "config.yaml").read_text(encoding="utf-8"))
         saved['env_cfg'].pop('velocity_estimator')
         cfg, _ = restore_saved_config(saved)
         self.assertFalse(enabled(cfg))
@@ -257,6 +281,8 @@ class VelocityEstimatorTests(unittest.TestCase):
         def privileged_path(**kwargs):
             raise AssertionError('Estimated dispatch called native actor-only inference')
         runner = SimpleNamespace(alg=alg, get_inference_policy=privileged_path)
+        with torch.no_grad():
+            alg.actor.mlp[-1].bias[:2] = torch.tensor([100., -100.])
         model = inference_policy(runner, env, 'estimated')
         a, v = model(obs), env.estimated_velocity.clone()
         obs['policy'].fill_(999)
@@ -265,7 +291,8 @@ class VelocityEstimatorTests(unittest.TestCase):
         b, w = model(obs), env.estimated_velocity.clone()
         torch.testing.assert_close(a, b)
         torch.testing.assert_close(v, w)
-        self.assertLessEqual(float(a.detach().abs().max()), 1.)
+        self.assertTrue((a.abs() <= env.action_limits).all())
+        torch.testing.assert_close(a[:, :2], (env.action_limits[:2] * torch.tensor([1., -1.])).expand(4, -1))
 
     def test_stop_metric_definitions_and_reset_censoring(self):
         from robot_gym.envs.go2w.evaluation.estimator import stop_metrics
@@ -279,6 +306,19 @@ class VelocityEstimatorTests(unittest.TestCase):
         self.assertIsNone(row['settled_after_s'])
         data['valid'][60:] = False
         self.assertEqual(stop_metrics(data, 0, 10, 100, .02), {'censored': True})
+
+    def test_stressed_truth_screen_replaces_only_linear_velocity(self):
+        from robot_gym.envs.go2w.evaluation.estimator import screen_observation
+        env = fake_env()
+        env.cfg.config_version = 14
+        obs = TensorDict(dict(policy=torch.ones(4, 58), velocity_target=torch.full((4, 3), .25)), batch_size=[4])
+        env.velocity_source = "truth"
+        clean = screen_observation(env, obs)
+        torch.testing.assert_close(clean["policy"][:, :3], torch.full((4, 3), .5))
+        torch.testing.assert_close(clean["policy"][:, 3:], obs["policy"][:, 3:])
+        torch.testing.assert_close(obs["policy"], torch.ones(4, 58))
+        env.velocity_source = "estimated"
+        self.assertIs(screen_observation(env, obs), obs)
 
     def test_frozen_warmup_and_full_reload(self):
         _, obs, alg = algorithm()
@@ -368,8 +408,8 @@ class VelocityEstimatorTests(unittest.TestCase):
                          "ONNX parity needs requirements-export.txt")
     def test_onnx_matches_eager(self):
         from robot_gym.utils.export import validate_onnx
-        _, obs, alg = algorithm()
-        model = EstimatedPolicy(alg.velocity_input, alg.actor.as_jit(), 1.).eval()
+        env, obs, alg = algorithm()
+        model = EstimatedPolicy(alg.velocity_input, alg.actor.as_jit(), env.action_limits).eval()
         with TemporaryDirectory() as folder:
             filename = Path(folder) / 'policy.onnx'
             history = obs['estimator_history']
@@ -420,6 +460,22 @@ class VelocityEstimatorTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, 'clock mode and hip thresholds'):
                         export_policy(None, env, out, onnx=True, parity_histories=source)
                     self.assertFalse(out.exists())
+
+    def test_v4_parity_requires_matching_checkpoint_and_bounded_history(self):
+        from robot_gym.utils.export import _validated_action_history
+        env = fake_env()
+        env.velocity_estimator_spec = lambda: env.spec
+        limits = env.action_limits.tolist()
+        history = np.zeros((2, 5, 55), dtype=np.float32)
+        history[0, 0, 37:53] = limits
+        recording = dict(velocity_source="estimated", action_bound=limits, checkpoint_sha256="same", histories=history)
+        self.assertIs(_validated_action_history(recording, env, limits, "same"), history)
+        for change in (dict(checkpoint_sha256="other"), dict(velocity_source="truth"), dict(action_bound=1.)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                _validated_action_history({**recording, **change}, env, limits, "same")
+        history[0, 0, 37] += .01
+        with self.assertRaisesRegex(ValueError, "exceed"):
+            _validated_action_history(recording, env, limits, "same")
 
 
 if __name__ == '__main__':

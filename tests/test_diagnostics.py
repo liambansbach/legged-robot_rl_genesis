@@ -79,10 +79,10 @@ class DiagnosticsTests(unittest.TestCase):
         x = origin[0] + np.arange(heights.shape[0]) * cfg.horizontal_scale
         inside = heights[abs(x - centers['uneven'][0]) < cfg.patch_size_m[0] * .4]
         self.assertAlmostEqual(float(inside.std()), cfg.relief_rms_m, delta=.0006)
-        self.assertTrue(.025 <= abs(inside).max() <= .0271)
+        self.assertTrue(.9 * cfg.relief_m <= abs(inside).max() <= cfg.relief_m + 1e-5)
         # Compare actual grid points separated by the 0.39 m wheel footprint.
         footprint = np.abs(inside[4:, 4:] - inside[:-4, :-4])
-        self.assertGreater(np.quantile(footprint, .9), .015)
+        self.assertGreater(np.quantile(footprint, .9), 1.6 * cfg.relief_rms_m)
         cfg.patch_size_m = [v / 2 for v in cfg.patch_size_m]
         smaller, origin, centers = mild_heightfield(cfg)
         scaled_xy = torch.tensor(tuple(centers.values()), dtype=torch.float32)
@@ -112,7 +112,7 @@ class DiagnosticsTests(unittest.TestCase):
             env._reset_root_states(ids)
         self.assertEqual(env.terrain_kind[0], 5)
         sampled = env.terrain_kind[ids].clamp(max=2).bincount() / len(ids)
-        torch.testing.assert_close(sampled, torch.tensor([.7, .2, .1]), atol=.012, rtol=0.)
+        torch.testing.assert_close(sampled, torch.tensor([.85, .05, .1]), atol=.012, rtol=0.)
         pos = env.robot.set_pos.call_args.args[0]
         starts = env.terrain_starts
         offsets = pos[:, :2] - starts[env.terrain_kind[ids]]

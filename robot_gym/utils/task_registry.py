@@ -164,8 +164,6 @@ class TaskRegistry:
         return env_cfg, train_cfg, checkpoint
 
     def resolve_replay(self, args):
-        if getattr(args, "init_stage_from", None):
-            raise ValueError("--init_stage_from is training-only; replay loads a saved run")
         if getattr(args, "estimator_init", False):
             raise ValueError("--estimator_init is training-only; replay requires saved estimator weights")
         env_cfg, train_cfg, checkpoint = self.load_saved_run(args, replay=True)
@@ -303,7 +301,8 @@ class TaskRegistry:
             )
 
         if enabled(env.cfg):
-            if save_config and (resume_path is None or not args.resume):
+            joint = env.cfg.velocity_estimator["stage"] == "joint"
+            if save_config and not joint and (resume_path is None or not args.resume):
                 raise ValueError("Estimator training requires a full parent checkpoint with --resume")
             if not save_config and (resume_path is None or getattr(args, "estimator_init", False)):
                 raise ValueError("Estimator inference requires a saved estimator checkpoint; --estimator_init is training-only")

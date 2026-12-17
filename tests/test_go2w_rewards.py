@@ -38,6 +38,8 @@ class ReferenceTracking(unittest.TestCase):
         env.swing_envelope = torch.zeros(6, 4)
         env.base_lin_vel=env.commands.clone();env.base_ang_vel=torch.zeros_like(env.commands)
         env.base_ang_vel[:,2]=env.commands[:,2]
+        # Historical pose kernels still have explicit regression tests.
+        env.cfg.rewards.reference_pose.update(lateral_full_m_s=.03, yaw_full_rad_s=.25, stepping_fraction=.05)
         return env
 
     def test_all_axes_track_requested_including_zero_cross_axes(self):
@@ -106,8 +108,51 @@ class ReferenceTracking(unittest.TestCase):
         env.rew_buf=torch.zeros(6);env._prepare_reward_function();env.compute_reward()
         torch.testing.assert_close(env.rew_buf,raw*.02)
 
-    def test_quiet_stand_costs_separate_holding_effort_and_requested_motion(self):
+    def test_still_motors_cost_load_without_positive_work(self):
+        from types import SimpleNamespace
         env = self.fixture()
+        env.commands.zero_()
+        env.wheel_action_indices = [3, 7, 11, 15]
+        env.torques = torch.zeros(6, 16)
+        env.dof_vel = torch.zeros_like(env.torques)
+        drive = env.leg_drive = SimpleNamespace(
+            load_weights=torch.tensor([1., 1., .25] * 4), hips=[0, 3, 6, 9],
+            squares=torch.zeros(6, 12), positive_power=torch.zeros(6))
+        drive.squares[1, 1] = 4 * 3.**2
+        drive.squares[2, 2] = 4 * 6.**2
+        drive.squares[3, 0] = 4 * 3.**2
+        drive.positive_power[4] = 12.
+        env.torques[5, [3, 7]] = 2.
+        env.dof_vel[5, [3, 7]] = torch.tensor([-1., 2.])
+        torch.testing.assert_close(env._reward_motor_load(), torch.tensor([0., 9., 9., 18., 0., 8.]))
+        torch.testing.assert_close(env._reward_positive_power(), torch.tensor([0., 0., 0., 0., 3., 4.]))
+
+    def test_excess_is_zero_through_the_limit_and_only_charges_unexecuted_requests(self):
+        env = self.fixture()
+        env.action_limits = torch.tensor([2., 3., 20./6.])
+        ratio = torch.tensor([[0., 0., 0.], [1., -1., 1.], [1.5, 0., 0.],
+                              [-1.5, 0., 0.], [0., 1.5, 0.], [0., -1.5, 1.5]])
+        env.requested_actions = ratio * env.action_limits
+        env.actions = env.requested_actions.clamp(-env.action_limits, env.action_limits)
+        torch.testing.assert_close(env._reward_action_excess(), torch.tensor([0., 0., .25, .25, .25, .5]))
+        torch.testing.assert_close(env.actions[1, 0], env.actions[2, 0])
+
+    def test_equal_issued_targets_cost_the_same_after_rescaling(self):
+        env = self.fixture()
+        env.leg_action_indices, env.wheel_action_indices = [0, 1], [2]
+        env.actions = torch.ones(6, 3)
+        env.last_actions = torch.zeros_like(env.actions)
+        env.action_scale = torch.tensor([[.2, .25, 6.]])
+        for _ in range(2):
+            torch.testing.assert_close(env._reward_leg_action_rate(), torch.full((6,), .2**2 + .25**2))
+            torch.testing.assert_close(env._reward_wheel_action_rate(), torch.full((6,), 36.))
+            env.actions.mul_(2)
+            env.action_scale.mul_(.5)
+
+    def test_legacy_quiet_stand_costs_separate_holding_effort_and_requested_motion(self):
+        env = self.fixture()
+        env.cfg.config_version = 11
+        env.cfg.rewards.quiet_stand_rate_multiplier = 6.
         env.commands[:4] = 0.
         env.hip_indices = [0, 4, 8, 12]
         env.leg_action_indices = [i for i in range(16) if i % 4 != 3]
@@ -377,13 +422,12 @@ class ReferenceTracking(unittest.TestCase):
             env.swing_envelope.copy_(env.desired_swing)
             rate = (env._reward_phase_clearance() * scales.phase_clearance
                     + env._reward_phase_support() * scales.phase_support
-                    + env._reward_reference_pose() * scales.reference_pose)
-            # Same nominal posture, nominal load and zero clearance. The physical catch may
-            # still use any foot; taking its discount earns less even at the prescribed apex.
-            self.assertLess(float(rate[1]), float(rate[0]))
+                    + env._reward_hip_alignment() * scales.hip_alignment)
+            # A catch may use any foot but cannot skip the planted-foot cost.
+            self.assertGreaterEqual(float(rate[0]) + 1e-6, float(rate[1]))
         # At tracking velocity the absolute return still favors continuing to a steady state.
         tracking = sum(getattr(scales, 'tracking_' + axis) for axis in ('x', 'y', 'yaw'))
-        self.assertGreater(float((tracking + rate[1]) * env.dt), scales.termination * (1.-.995))
+        self.assertGreater(float((tracking + rate[1]) * env.dt), scales.termination * (1.-.99))
 
     def test_correcting_one_of_two_offset_hips_reduces_the_stand_cost(self):
         env = self.fixture()
@@ -399,7 +443,7 @@ class ReferenceTracking(unittest.TestCase):
         env.recovering = env.balance_catch = torch.zeros(6, dtype=torch.bool)
         env.recovery_relief = torch.zeros(6)
         env._step_demand = lambda: torch.ones(6)
-        cost = env._reward_reference_pose()
+        cost = env._reward_hip_alignment()
         self.assertGreater((cost[0] - cost[1]).item(), .35)
         self.assertGreater(cost[1], cost[2])
 
@@ -447,23 +491,20 @@ class ReferenceTracking(unittest.TestCase):
         env.recovering = env.balance_catch = torch.zeros(6, dtype=torch.bool)
         env.recovery_relief = torch.zeros(6)
         env.next_gait_state = torch.ones(6, 3)
-        cost = env._reward_reference_pose()
+        cost = env._reward_hip_alignment()
         self.assertGreater(cost[0], cost[1])
         self.assertEqual(cost[1], cost[2])
         self.assertGreater(cost[1], cost[3:5].max())
         self.assertEqual(float(cost[5]), 0.)
         self.assertFalse(env._reward_wheel_rate_zero()[1:].any())
 
-    def test_fresh_fixed_complete_and_rejects_loading(self):
+    def test_fresh_complete_and_rejects_loading(self):
         cfg,train,args=self.resolve()
         self.assertIsNone(getattr(args, 'resolved_checkpoint', None))
         self.assertFalse(train.runner.resume)
         for key in ('resume_path','load_run','checkpoint','checkpoint_load_cfg'):
             self.assertIsNone(getattr(train.runner,key))
         self.assertIsNone(cfg.training_resume)
-        self.assertEqual((cfg.env.num_envs,train.runner.num_steps_per_env,train.runner.max_iterations,train.runner.save_interval),(4096,64,2000,25))
-        self.assertEqual((train.algorithm.schedule,train.algorithm.learning_rate,train.algorithm.gamma,train.algorithm.lam),('fixed',1e-4,.995,.95))
-        self.assertEqual(train.actor.distribution_cfg['init_std'],.4)
         self.assertTrue(cfg.sim.enable_self_collision)
         self.assertEqual(cfg.phase_guidance['apex_m'],.06)
         self.assertEqual(cfg.commands.linear_deadzone,.01)

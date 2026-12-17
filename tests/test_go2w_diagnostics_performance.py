@@ -33,6 +33,8 @@ class DiagnosticsReductionsTest(unittest.TestCase):
         d = self.make_diagnostics()
         raw, commands = torch.randn(37), torch.randn(37, 3)
         commands[:8] = 0.
+        d.env.base_lin_vel = torch.randn(37, 3)
+        d.env.base_ang_vel = torch.randn(37, 3)
         d.env.wheel_contact_lateral_speed = torch.randn(37, 4)
         before = {k: v.clone() for k, v in vars(d.env).items() if torch.is_tensor(v)}
         rng = torch.get_rng_state().clone()
@@ -46,6 +48,9 @@ class DiagnosticsReductionsTest(unittest.TestCase):
             expected.append(torch.stack((mask.sum(), values.sum(), (values < 0).sum(),
                                          (-values.clamp_max(0)).sum())).float() * 2)
         torch.testing.assert_close(d.rewards, torch.stack(expected))
+        actual = torch.cat((d.env.base_lin_vel[:, :2], d.env.base_ang_vel[:, 2:]), dim=-1)
+        errors = (actual - commands).abs()
+        torch.testing.assert_close(d.tracking, torch.stack([errors[mask].sum(0) * 2 for mask in masks]))
         angles = quat_to_xyz(d.env.base_quat, rpy=True)[:, :2]
         valid = ~d.env.reset_buf.bool() & (d.env.nonfoot_contact_count == 0)
         expected = []
@@ -63,6 +68,35 @@ class DiagnosticsReductionsTest(unittest.TestCase):
         self.assertTrue(torch.equal(torch.get_rng_state(), rng))
         for key, value in before.items():
             self.assertTrue(torch.equal(value, getattr(d.env, key)), key)
+
+    def test_stop_velocity_pairs_the_actor_input_with_truth_across_updates(self):
+        d = self.make_diagnostics(3)
+        d.env.dt = .02
+        d.previous_valid = torch.zeros(3, dtype=torch.bool)
+        d.stop_ticks = torch.full((3,), -1, dtype=torch.long)
+        policy = torch.zeros(3, 58)
+        policy[:, 0] = torch.tensor([.02, -.04, .1])
+        target = torch.tensor([[-.01, 0., 0.], [.01, 0., 0.], [.2, 0., 0.]])
+        obs = {"policy": policy, "velocity_target": target}
+        policy[0, 9], policy[1, 11] = -.3, 1.
+        d.record_stop_velocity(obs, 2.)
+        d.previous_valid.fill_(True)
+        policy[:, 9:12].zero_()
+        for _ in range(63):
+            d.record_stop_velocity(obs, 2.)
+        d.reset_aggregates()
+        for _ in range(13):
+            d.record_stop_velocity(obs, 2.)
+        self.assertEqual(int(d.rollout["stop_vx"][1]), 0)
+        d.record_stop_velocity(obs, 2.)
+        total, count = d.rollout["stop_vx"]
+        self.assertEqual(int(count), 2)  # The third environment never moved.
+        torch.testing.assert_close(total, torch.tensor([0., .02, -.01, .05]))
+        d.previous_valid[0] = False
+        policy[1, 10] = .001
+        d.record_stop_velocity(obs, 2.)
+        self.assertEqual(int(d.rollout["stop_vx"][1]), 2)
+        self.assertEqual(d.stop_ticks.tolist(), [-1, 0, -1])
 
     def test_masked_slew_counts_and_all_excluded(self):
         d = self.make_diagnostics()
@@ -113,6 +147,22 @@ class DiagnosticsReductionsTest(unittest.TestCase):
         total, count = d.rollout['sampled_target_slew_squared_per_s2']
         self.assertEqual(int(count), 2)
         torch.testing.assert_close(total / count, expected.mean(0))
+
+    def test_per_joint_physical_limits_determine_clipping_and_slew(self):
+        d = self.make_diagnostics(4)
+        d.env.cfg = SimpleNamespace(normalization=SimpleNamespace(clip_actions=100.),
+                                    control=SimpleNamespace(wheel_velocity_target_limit=18.))
+        d.env.action_scale = torch.tensor([.2, .25, .25, 6.] * 4)
+        d.env.action_limits = torch.tensor([2., 2.5, 1.5, 3.] * 4)
+        d.env.wheel_action_indices = [3, 7, 11, 15]
+        d.previous_mean = d.previous_sample = None
+        actions = torch.tensor([[2., -2., 1.7, -4.] * 4] * 4)
+        d.record_actions(actions, actions)
+        torch.testing.assert_close(d.targets(actions), torch.tensor([[.4, -.5, .375, -18.] * 4] * 4))
+        torch.testing.assert_close(d.rollout["sampled_action_clipping_fraction"][0],
+                                   torch.tensor([0., 0., 4., 4.] * 4))
+        torch.testing.assert_close(d.rollout["deterministic_mean_saturation_fraction"][0],
+                                   torch.tensor([4., 0., 4., 4.] * 4))
 
 
 if __name__ == '__main__':

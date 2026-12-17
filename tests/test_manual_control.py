@@ -147,7 +147,7 @@ class ManualControlTests(unittest.TestCase):
 
     def test_replay_applies_input_before_actual_policy_observation_for_each_robot(self):
         for task, count, extra in (("dodo", 1, []), ("go2", 3, ["--num_envs", "3"]),
-                                   ("go2w", 1, ["--steps", "3"])):
+                                   ("go2w", 1, ["--steps", "3", "--velocity_source", "truth"])):
             e = test_fixed_command.FixedCommandTests().make_env(task)
             cfg, train = e.cfg, task_registry.get_cfgs(task)[1]
             limits = tuple(tuple(getattr(cfg.commands.ranges, name))

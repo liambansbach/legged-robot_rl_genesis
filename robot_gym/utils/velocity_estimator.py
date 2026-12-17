@@ -48,7 +48,7 @@ def configure(env_cfg, args, train_cfg=None):
                 cfg[key] = value
         if cfg["history_length"] < 1 or cfg["sensor_delay_steps"] < 0 or cfg["sensor_hold_steps"] < 1:
             raise ValueError("Invalid estimator history or sensor timing")
-        if cfg['stage'] not in ('warmup', 'finetune') or not cfg['hidden_dims'] or min(cfg['hidden_dims']) < 1:
+        if cfg['stage'] not in ('warmup', 'finetune', 'joint') or not cfg['hidden_dims'] or min(cfg['hidden_dims']) < 1:
             raise ValueError("Invalid estimator stage or MLP widths")
     elif (getattr(args, "velocity_source", None) == "estimated" or
           any(getattr(args, name, None) is not None
@@ -203,7 +203,7 @@ class EstimatedPolicy(nn.Module):
     def __init__(self, inputs, actor, action_limit):
         super().__init__()
         self.inputs, self.actor = inputs, actor
-        self.action_limit = float(action_limit)
+        self.register_buffer("action_limit", torch.as_tensor(action_limit, dtype=torch.float32))
 
     def forward(self, history: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         obs, velocity = self.inputs(history)
@@ -211,7 +211,7 @@ class EstimatedPolicy(nn.Module):
 
 
 def _estimated_policy(inputs, actor, env):
-    model = EstimatedPolicy(inputs, actor, env.cfg.normalization.clip_actions)
+    model = EstimatedPolicy(inputs, actor, getattr(env, "action_limits", env.cfg.normalization.clip_actions))
     wrap = getattr(env, "wrap_estimated_policy", None)
     return wrap(model) if wrap else model
 

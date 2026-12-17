@@ -132,6 +132,7 @@ class TrainingDiagnostics:
         self.previous_valid = torch.zeros(
             env.num_envs, dtype=torch.bool, device=env.device
         )
+        self.stop_ticks = torch.full_like(self.previous_valid, -1, dtype=torch.long)
         self.current_batch = None
         self.original_batch_size = None
         self.iteration = runner.current_learning_iteration
@@ -152,6 +153,8 @@ class TrainingDiagnostics:
         self.kl = []
         self.measured_kl = []
         self.ppo_clip = []
+        self.original_clip = []
+        self.tracking = None
         self.term_totals = {}
         self.posture = None
         self.scrubbing = None
@@ -183,14 +186,23 @@ class TrainingDiagnostics:
             total, count = torch.zeros_like(summed), 0
         self.rollout[key] = (total + summed, count + samples)
 
+    def record_stop_velocity(self, observations, velocity_scale):
+        """Pair the actor's pre-action vx with its same-tick target after braking."""
+        policy = observations["policy"]
+        moving = policy[:, 9:12].ne(0).any(dim=1)
+        # -1 excludes initial stands. A stop can span multiple PPO updates.
+        ticks = torch.where(self.previous_valid.reshape(-1), self.stop_ticks, -1)
+        self.stop_ticks = torch.where(moving, 0, ticks + (ticks >= 0))
+        vx = observations["velocity_target"][:, 0]
+        error = policy[:, 0] / velocity_scale - vx
+        # At 50 Hz the first eligible observation is 76 intervals after the zero edge.
+        self.add("stop_vx", torch.stack((vx, vx.abs(), error, error.abs()), dim=1),
+                 self.stop_ticks > round(1.52 / self.env.dt))
+
     def targets(self, actions):
         e = self.env
-        value = (
-            actions.clamp(
-                -e.cfg.normalization.clip_actions, e.cfg.normalization.clip_actions
-            )
-            * e.action_scale
-        )
+        clip = getattr(e, "action_limits", e.cfg.normalization.clip_actions)
+        value = actions.clamp(-clip, clip) * e.action_scale
         wheels = e.wheel_action_indices
         value[:, wheels] = value[:, wheels].clamp(
             -e.cfg.control.wheel_velocity_target_limit,
@@ -201,7 +213,7 @@ class TrainingDiagnostics:
         )
 
     def record_actions(self, actions, mean):
-        clip = self.env.cfg.normalization.clip_actions
+        clip = getattr(self.env, "action_limits", self.env.cfg.normalization.clip_actions)
         self.add("raw_mean", mean)
         self.add("raw_mean_squared", mean.square())
         self.add("sampled_action_clipping_fraction", actions.abs() > clip)
@@ -249,6 +261,12 @@ class TrainingDiagnostics:
         summary = torch.stack((masks.sum(0), values.sum(0), (values < 0).sum(0),
                                (-values.clamp_max(0)).sum(0)), dim=1).float()
         self.rewards = summary if self.rewards is None else self.rewards + summary
+        if hasattr(self.env, "base_lin_vel"):
+            # Use the same command and completed transition as the tracking reward,
+            # before resampling or resetting any environment.
+            actual = torch.cat((self.env.base_lin_vel[:, :2], self.env.base_ang_vel[:, 2:3]), dim=1)
+            absolute_error = masks.float().T @ (actual - commands[:, :3]).abs()
+            self.tracking = absolute_error if self.tracking is None else self.tracking + absolute_error
         if hasattr(self.env, "catch_outside_disturbance"):
             recover = self.env.recovering
             fallen = self.env.reset_buf.bool() & ~self.env.time_out_buf
@@ -273,6 +291,8 @@ class TrainingDiagnostics:
             result = original_act(obs)
             with torch.no_grad():
                 self.record_actions(result, alg.actor.output_mean.detach())
+                if hasattr(alg, "velocity_input"):
+                    self.record_stop_velocity(alg.transition.observations, alg.velocity_input.velocity_scale)
             return result
 
         def process_env_step(obs, rewards, dones, extras):
@@ -295,34 +315,36 @@ class TrainingDiagnostics:
                     # Native symmetry retains old parameters for original samples only.
                     # Reuse this pass's distributions even when fixed LR skips scheduler KL.
                     n = self.original_batch_size
-                    current = tuple(p[:n].detach() for p in alg.actor.output_distribution_params)
-                    old = tuple(p.detach() for p in self.current_batch.old_distribution_params)
-                    self.measured_kl.append(original_kl(old, current).mean().detach())
+                    if alg.schedule != "adaptive" or alg.desired_kl is None:
+                        current = tuple(p[:n] for p in alg.actor.output_distribution_params)
+                        self.measured_kl.append(original_kl(self.current_batch.old_distribution_params, current).mean())
                     ratio = (
                         result - self.current_batch.old_actions_log_prob.squeeze()
                     ).exp()
-                    self.ppo_clip.append(
-                        ((ratio - 1).abs() > alg.clip_param).float().mean().detach()
-                    )
+                    clipped = ((ratio - 1).abs() > alg.clip_param).float()
+                    self.ppo_clip.append(clipped.mean())
+                    self.original_clip.append(clipped[:n].mean())
             return result
 
         def kl(old, new):
             result = original_kl(old, new)
             self.kl.append(result.detach().mean())
+            self.measured_kl.append(self.kl[-1])
             return result
 
         def update():
             result = original_update()
-            self.flush(alg)
+            self.flush(alg, result)
             return result
 
         alg.act, alg.process_env_step, alg.update = act, process_env_step, update
         alg.storage.mini_batch_generator = batches
         alg.actor.get_output_log_prob, alg.actor.get_kl_divergence = log_prob, kl
 
-    def flush(self, alg):
+    def flush(self, alg, losses):
         # A mask can exclude an entire rollout; omit it as before, never emit NaN.
         vectors = {key: total / count for key, (total, count) in self.rollout.items() if count > 0}
+        stop_vx = vectors.pop("stop_vx", None)
         for key in list(vectors):
             if "squared_per_s2" in key:
                 vectors[key.replace("squared_per_s2", "rms_per_s")] = vectors.pop(
@@ -330,10 +352,12 @@ class TrainingDiagnostics:
                 ).sqrt()
         std = std_parameters(alg.actor.distribution)
         groups = {}
-        for name, ids in (
-            ("legs", self.env.leg_action_indices),
-            ("wheels", self.env.wheel_action_indices),
-        ):
+        joint_groups = {"legs": self.env.leg_action_indices, "wheels": self.env.wheel_action_indices}
+        for joint in ("hip", "thigh", "calf"):
+            joint_groups[joint] = [i for i, name in enumerate(self.env.joint_names) if name.endswith(f"_{joint}_joint")]
+        for name, ids in joint_groups.items():
+            if not len(ids):
+                continue
             groups[name] = {
                 key: value[ids].float().mean()
                 for key, value in {**vectors, **std}.items()
@@ -362,9 +386,17 @@ class TrainingDiagnostics:
             "groups": groups,
             "scheduler_kl_per_minibatch": self.kl,
             "measured_kl_per_minibatch": self.measured_kl,
-            "measured_kl_scope": "Old rollout distribution versus current distribution in the existing PPO pass; original samples before symmetry augmentation; diagnostics only, no scheduler decision",
+            "measured_kl_scope": "Old versus current distribution on original samples. Reuses scheduler KL for adaptive PPO.",
             "ppo_clip_fraction_per_minibatch": self.ppo_clip,
             "learning_rate_after_update": alg.learning_rate,
+            "ppo": {
+                "learning_rate": alg.learning_rate,
+                "kl": torch.stack(self.measured_kl).mean(),
+                "clip_fraction": torch.stack(self.original_clip).mean(),
+                "clip_fraction_with_augmentation": torch.stack(self.ppo_clip).mean(),
+                **{k: v for k, v in losses.items() if k in ("value", "entropy", "surrogate")
+                   or k.startswith(("estimator_rmse_", "estimator_bias_"))},
+            },
             "nonterminal_reward": rewards,
             "reward_terms": {name: {"raw_mean": float(total[1] / total[0]),
                                      "weighted_mean_per_tick": float(total[2] / total[0])}
@@ -378,6 +410,18 @@ class TrainingDiagnostics:
             },
             "slew_definition": "Consecutive clipped/scaled targets on sampled rollout states, excluding reset boundaries; mean path is a counterfactual at those same states; no extra policy calls",
         }
+        if self.tracking is not None:
+            row["tracking_by_family"] = {
+                name: dict(zip(("vx_mae_m_s", "vy_mae_m_s", "yaw_mae_rad_s"),
+                               (errors / rewards[name]["sample_count"]).tolist()))
+                for name, errors in zip(("all", "unlabelled_initial", *self.families), self.tracking)
+                if name in rewards
+            }
+        if stop_vx is not None:
+            mean, absolute, bias, mae = stop_vx.tolist()
+            row["stop_vx"] = {"samples": int(self.rollout["stop_vx"][1]),
+                              "mean_m_s": mean, "mean_abs_m_s": absolute,
+                              "estimator_bias_m_s": bias, "estimator_mae_m_s": mae}
         row["body_posture_by_family"] = {
             name: {"samples": int(v[0]), "signed_mean_roll_pitch_rad": (v[1:3]/v[0]).tolist(),
                    "rms_roll_pitch_rad": (v[3:5]/v[0]).sqrt().tolist()}

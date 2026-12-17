@@ -110,7 +110,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ## RSL-RL
 
-The regularized PPO update in robot_gym/utils/estimator_ppo.py adapts the feedforward update from RSL-RL 5.5.1.
+The velocity estimator in robot_gym/utils/estimator_ppo.py uses the native PPO update from RSL-RL 5.5.1.
 
 ```text
 Copyright (c) 2026, ETH Zurich

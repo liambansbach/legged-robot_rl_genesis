@@ -9,11 +9,11 @@ import torch
 
 
 class BoundedPolicy(torch.nn.Module):
-    def __init__(self, actor, observation_limit: float, action_limit: float):
+    def __init__(self, actor, observation_limit: float, action_limit):
         super().__init__()
         self.actor = actor
         self.observation_limit = observation_limit
-        self.action_limit = action_limit
+        self.register_buffer("action_limit", torch.as_tensor(action_limit, dtype=torch.float32))
 
     def forward(self, observations: torch.Tensor) -> torch.Tensor:
         return self.actor(
@@ -54,13 +54,38 @@ def validate_onnx(model, filename, histories):
                 runtime=ort.__version__, provider="CPUExecutionProvider")
 
 
+def _validated_action_history(recording, env, bounds, checkpoint_hash):
+    """Interface 4 requires histories collected by the same bounded controller."""
+    import numpy as np
+
+    if (str(recording.get("checkpoint_sha256", "")) != checkpoint_hash
+            or str(recording.get("velocity_source", "")) != "estimated"):
+        raise ValueError("Use estimated parity histories from this checkpoint's estimator screen")
+    if not np.array_equal(recording.get("action_bound"), bounds):
+        raise ValueError("Parity histories must use the exported policy's per-joint action bounds")
+    spec = env.velocity_estimator_spec()
+    field = next(f for f in spec["fields"] if f["name"] == "previous_issued_clipped_action")
+    history = recording["histories"]
+    shape = (env.cfg.velocity_estimator["history_length"], len(spec["feature_indices"]))
+    if history.shape[1:] != shape or not len(history) or not np.isfinite(history).all():
+        raise ValueError("Parity histories need nonempty finite frames with the exported history shape")
+    issued = history[:, :, field["start"]:field["stop"]]
+    if (np.abs(issued) > bounds).any():
+        raise ValueError("Issued actions in parity histories exceed the exported action bounds")
+    return history
+
+
 def export_policy(runner, env, path, onnx=False, parity_histories=None):
+    from robot_gym.utils.diagnostics import sha256
     from robot_gym.utils.velocity_estimator import enabled, deployment_policy
     path = Path(path)
     if path.exists() and any(path.iterdir()):
         raise ValueError(f"Refusing to overwrite export: {path}; choose --export_dir")
     task_metadata = env.export_metadata()
-    tagged_clock = {}
+    bounds = getattr(env, "action_limits", None)
+    bounds = bounds.tolist() if torch.is_tensor(bounds) else env.cfg.normalization.clip_actions
+    checkpoint_hash = None
+    recording_metadata = {}
     if onnx and enabled(env.cfg):
         import numpy as np
         if parity_histories is None:
@@ -76,20 +101,29 @@ def export_policy(runner, env, path, onnx=False, parity_histories=None):
                         np.asarray(recording.get('posture_gate_rad', []), dtype=np.float32),
                         np.asarray(phase.get('posture_gate_rad', []), dtype=np.float32))):
                     raise ValueError("Parity histories must use the exported policy's clock mode and hip thresholds")
-                tagged_clock = dict(clock_mode=mode, posture_gate_rad=phase.get('posture_gate_rad', []))
+                recording_metadata.update(clock_mode=mode, posture_gate_rad=phase.get('posture_gate_rad', []))
             if filtered:
-                tagged_clock['quiet_stand_filter'] = True
+                recording_metadata['quiet_stand_filter'] = True
             leg_weight = task_metadata.get('leg_velocity_filter', 0.)
             if float(recording.get('leg_velocity_filter', 0.)) != leg_weight:
                 raise ValueError("Parity histories must use the exported policy's leg velocity filter")
             if leg_weight:
-                tagged_clock['leg_velocity_filter'] = leg_weight
+                recording_metadata['leg_velocity_filter'] = leg_weight
+            if getattr(runner, "checkpoint_path", None):
+                checkpoint_hash = sha256(runner.checkpoint_path)
+            if isinstance(bounds, list):
+                history = _validated_action_history(recording, env, bounds, checkpoint_hash)
+                recording_metadata.update(action_bound=bounds, checkpoint_sha256=checkpoint_hash,
+                                          velocity_source="estimated")
+            else:
+                history = recording['histories']
+            reset, reset_frames = recording['reset'], recording['reset_frames']
     path.mkdir(parents=True, exist_ok=True)
     actor = runner.alg.get_policy().as_jit().cpu().eval()
     policy = BoundedPolicy(
         actor,
         float(env.cfg.normalization.clip_observations),
-        float(env.cfg.normalization.clip_actions),
+        bounds,
     ).eval()
     torch.jit.script(policy).save(str(path / "policy_1.pt"))
     contract = {
@@ -104,7 +138,7 @@ def export_policy(runner, env, path, onnx=False, parity_histories=None):
         "effort_limits": env.torque_limits.tolist(),
         "joint_velocity_limits": env.dof_vel_limits.tolist(),
         "checkpoint": str(getattr(runner, "checkpoint_path", None)),
-        "action_bound": env.cfg.normalization.clip_actions,
+        "action_bound": bounds,
         "policy_dt": env.dt,
         "physics_dt": env.cfg.sim.dt,
         "observation_normalization": "embedded",
@@ -164,7 +198,7 @@ def export_policy(runner, env, path, onnx=False, parity_histories=None):
             digest.update(source.relative_to(Path(__file__).parents[1]).as_posix().encode())
             digest.update(source.read_bytes())
         contract['source_python_tree_sha256'] = digest.hexdigest()
-        contract.update(interface_version=3, inference_path="estimated velocity from startup",
+        contract.update(interface_version=4 if isinstance(bounds, list) else 3, inference_path="estimated velocity from startup",
             external_input={"name": "history", "shape": ["batch", env.cfg.velocity_estimator['history_length'],
                             len(spec['feature_indices'])], "dtype": "float32"},
             outputs=["clipped_actions", "velocity_m_s"],
@@ -191,14 +225,11 @@ def export_policy(runner, env, path, onnx=False, parity_histories=None):
                         actor_indices=spec['velocity_indices'], scale=spec['velocity_scale'])
         (path / 'runtime_config.json').write_text(json.dumps(class_to_dict(env.cfg), indent=2), encoding='utf-8')
         if onnx:
-            recorded = np.load(parity_histories, allow_pickle=False)
-            history = recorded['histories']
             screen = Path(parity_histories).with_name('metrics.json')
             if screen.exists():
                 summary = json.loads(screen.read_text(encoding='utf-8'))
-                checkpoint_hash = hashlib.sha256(Path(runner.checkpoint_path).read_bytes()).hexdigest()
                 definition = summary.get('definition', {})
-                if (definition.get('checkpoint_sha256') == checkpoint_hash and
+                if (checkpoint_hash and definition.get('checkpoint_sha256') == checkpoint_hash and
                         bool(definition.get('quiet_stand_filter')) == bool(contract.get('quiet_stand_filter')) and
                         definition.get('leg_velocity_filter', 0.) == contract.get('leg_velocity_filter', 0.) and
                         definition.get('simulated_leg_drive') == contract.get('simulated_leg_drive')):
@@ -216,10 +247,10 @@ def export_policy(runner, env, path, onnx=False, parity_histories=None):
                     for i, (a, b) in enumerate(zip(eager, scripted(inputs))):
                         torch.testing.assert_close(a, b, atol=2e-5, rtol=2e-5)
                         expected[i].append(a.numpy())
-            np.savez_compressed(path / 'parity_samples.npz', histories=history, reset=recorded['reset'],
-                                reset_frames=recorded['reset_frames'],
+            np.savez_compressed(path / 'parity_samples.npz', histories=history, reset=reset,
+                                reset_frames=reset_frames,
                                 expected_actions=np.concatenate(expected[0]),
-                                expected_velocity=np.concatenate(expected[1]), **tagged_clock)
+                                expected_velocity=np.concatenate(expected[1]), **recording_metadata)
             torch.onnx.export(combined, (torch.from_numpy(history[:1]).float(),), str(path / 'policy.onnx'),
                 input_names=['history'], output_names=['clipped_actions', 'velocity_m_s'],
                 dynamic_axes={'history': {0: 'batch'}, 'clipped_actions': {0: 'batch'}, 'velocity_m_s': {0: 'batch'}},
@@ -232,9 +263,9 @@ def export_policy(runner, env, path, onnx=False, parity_histories=None):
             input_names=['observations'], output_names=['clipped_actions'],
             dynamic_axes={'observations': {0: 'batch'}, 'clipped_actions': {0: 'batch'}}, opset_version=17, dynamo=False)
     if env.cfg.control.armature is not None:
-        from robot_gym.utils.diagnostics import joint_dynamics, write_json, sha256
+        from robot_gym.utils.diagnostics import joint_dynamics, write_json
         contract["actor_sha256"] = sha256(path / "policy_1.pt")
-        contract["checkpoint_sha256"] = sha256(runner.checkpoint_path)
+        contract["checkpoint_sha256"] = checkpoint_hash or sha256(runner.checkpoint_path)
         write_json(path / "runtime_dynamics.json", joint_dynamics(env.robot, env.joint_names))
     (path / "contract.json").write_text(json.dumps(contract, indent=2), encoding='utf-8')
     return policy

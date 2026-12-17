@@ -62,7 +62,7 @@ class SymmetryTests(unittest.TestCase):
             )
             self.assertEqual(self.cfg.control.control_type[name], "V" if wheel else "P")
             self.assertEqual(
-                self.cfg.control.action_scale[name], {"foot": 18.0, "hip": .30, "thigh": .35, "calf": .40}[name.split("_")[1]]
+                self.cfg.control.action_scale[name], {"foot": 6., "hip": .20, "thigh": .25, "calf": .25}[name.split("_")[1]]
             )
         nominal = torch.tensor(
             [

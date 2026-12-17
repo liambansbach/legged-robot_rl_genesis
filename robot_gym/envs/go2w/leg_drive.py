@@ -54,6 +54,14 @@ class LegDrive:
         self.limit = env.torque_limits[self.legs]
         self.wheel_limit = env.dof_vel_limits[self.wheels].clamp(max=env.cfg.control.wheel_velocity_target_limit)
         self.kp = torch.zeros_like(env.actions[:, self.legs])
+        self.measure_effort = getattr(env.cfg, "config_version", 0) >= 15 and not env.cfg.env.play_mode
+        if self.measure_effort:
+            # Same relative calf weight as the historical stand-load index.
+            families = [env.joint_names[i].split("_")[1] for i in self.legs]
+            self.load_weights = self.kp.new_tensor([.25 if f == "calf" else 1. for f in families])
+            self.hips = [i for i, f in enumerate(families) if f == "hip"]
+            self.squares = torch.zeros_like(self.kp)
+            self.positive_power = self.kp.new_zeros(len(self.kp))
         self.kd = torch.zeros_like(self.kp)
         self.slow = torch.zeros_like(self.kp)
         self.fresh = torch.ones_like(self.delay, dtype=torch.bool)
@@ -133,6 +141,9 @@ class LegDrive:
         return torque
 
     def set_targets(self, env, actions):
+        if self.measure_effort:
+            self.squares.zero_()
+            self.positive_power.zero_()
         self.previous_targets, self.targets = self.targets, actions * env.action_scale
         self.targets[:, self.legs] += env.default_dof_pos[:, self.legs]
         self.targets[:, self.wheels] = self.targets[:, self.wheels].clamp(-self.wheel_limit, self.wheel_limit)
@@ -144,5 +155,9 @@ class LegDrive:
         targets = torch.where((self.delay > substep)[:, None], self.previous_targets, self.targets)
         q = env.robot.get_dofs_position(env.p_control_dof_idx)
         dq = env.robot.get_dofs_velocity(env.p_control_dof_idx)
-        env.robot.control_dofs_force(self.torque(targets[:, self.legs], q, dq), env.p_control_dof_idx)
+        torque = self.torque(targets[:, self.legs], q, dq)
+        env.robot.control_dofs_force(torque, env.p_control_dof_idx)
+        if self.measure_effort:
+            self.squares.addcmul_(torque, torque)
+            self.positive_power.add_((torque * dq).relu().sum(dim=1))
         env.robot.control_dofs_velocity(targets[:, self.wheels], env.v_control_dof_idx)

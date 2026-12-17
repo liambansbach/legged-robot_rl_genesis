@@ -22,6 +22,35 @@ def check_continuation_output(checkpoint, output):
     if output.exists():
         raise ValueError(f"Continuation output must be fresh: {output}")
 
+def comparison_actor(filename, target):
+    """Only swap actors between identical observation and actuator interfaces."""
+    import yaml
+    from ..go2w_config import action_limits, restore_saved_config
+    from robot_gym.utils.diagnostics import sha256
+    from robot_gym.utils.helpers import class_to_dict
+
+    checkpoint = Path(filename).resolve(strict=True)
+    config_path = checkpoint.with_name("config.yaml")
+    source, _ = restore_saved_config(yaml.safe_load(config_path.read_text(encoding="utf-8")))
+    fields = ("asset.joint_names", "asset.sha256", "init_state.default_joint_angles", "normalization",
+              "control.action_scale", "control.control_type", "control.decimation", "sim.dt")
+    for field in fields:
+        a, b = source, target
+        for key in field.split("."):
+            a, b = getattr(a, key), getattr(b, key)
+        if class_to_dict(a) != class_to_dict(b):
+            raise ValueError(f"Incompatible comparison actor: {field}. Evaluate each with its own controller.")
+    if (action_limits(source, source.asset.joint_names) != action_limits(target, target.asset.joint_names)
+            or any(source.phase_guidance[k] != target.phase_guidance[k]
+                   for k in ("period_s", "stance_fraction", "offsets"))):
+        raise ValueError("Incompatible comparison actor limits or clock")
+    return dict(checkpoint=str(checkpoint), checkpoint_sha256=sha256(checkpoint),
+                source_config=str(config_path), source_config_sha256=sha256(config_path),
+                source_config_version=source.config_version, source_kp=source.control.stiffness,
+                source_kd=source.control.damping, phase_observation_mode=source.phase_observation_mode,
+                posture_gate_rad=source.phase_guidance.get('posture_gate_rad'))
+
+
 class PhysicsDiagnostics:
     """No sampling, state writes, rewards or policy calls. Attached explicitly after build."""
 
@@ -109,7 +138,7 @@ def loaded_properties(env):
 
 
 def summarize(
-    data, commands, done, dt, transition, leg_ids, limits, default_pos, action_scale
+    data, commands, done, dt, transition, leg_ids, limits, default_pos, target_span
 ):
     """Per-condition outcomes kept alongside survivor-only errors; units remain explicit."""
     velocity = np.concatenate(
@@ -126,7 +155,7 @@ def summarize(
         support = data["foot_contacts"][:end, i]
         final = slice(max(0, end - round(2 / dt)), end)
         target = data["leg_position_targets"][final, i]
-        margin = action_scale[leg_ids] - np.abs(target - default_pos[leg_ids])
+        margin = target_span[leg_ids] - np.abs(target - default_pos[leg_ids])
         item = {
             "fell": fallen,
             "reset_count": int(done[:, i].sum()),

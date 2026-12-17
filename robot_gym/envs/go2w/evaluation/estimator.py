@@ -24,6 +24,16 @@ TOLERANCES = dict(tracking_rmse_ratio=1.15, tracking_rmse_allowance=[.03, .03, .
     additional_falls=0, additional_abnormal_contact_ticks=0)
 
 
+def screen_observation(env, obs):
+    """Keep noisy proprioception, replacing only the truth comparator's velocity."""
+    if env.velocity_source != "truth" or env.cfg.config_version < 6 or "velocity_target" not in obs:
+        return obs
+    clean = obs.clone(recurse=False)
+    clean["policy"] = obs["policy"].clone()
+    clean["policy"][:, :3] = obs["velocity_target"] * env.obs_scales.lin_vel
+    return clean
+
+
 def lag_samples(estimated, truth, max_lag=10):
     """Coarse positive prediction lag at maximum centered correlation; null if static."""
     result = []
@@ -73,7 +83,7 @@ def stop_metrics(data, j, first, last, dt):
     return result
 
 
-def metrics(data, dt, stop_windows=None):
+def metrics(data, dt, stop_windows=None, action_bounds=1.):
     actual = np.concatenate((data['velocity'][..., :2], data['angular'][..., 2:3]), axis=-1)
     tracking = actual - data['commands']
     stop_windows = stop_windows or [('stop', 4., 6.), ('final_stop', 10., len(actual)*dt)]
@@ -92,7 +102,7 @@ def metrics(data, dt, stop_windows=None):
             cross_axis_rms=np.sqrt(np.mean(np.where(data['commands'][valid, j] == 0, actual[valid, j], 0.)**2, axis=0)).tolist(),
             max_tilt_rad=float(np.arccos(np.clip(np.cos(data['rpy'][valid, j, :2]).prod(axis=1), -1, 1)).max()),
             min_height_m=float(data.get('base_clearance', data['position'][..., 2])[valid, j].min()),
-            saturation_fraction=float((abs(data['actions'][valid, j]) >= 1.-1e-6).mean()),
+            saturation_fraction=float((abs(data['actions'][valid, j]) >= np.asarray(action_bounds)-1e-6).mean()),
             falls=int(data['fallen'][valid, j].sum()),
             abnormal_contact_ticks=int((data['contacts'][valid, j] > 0).sum())))
         if 'estimate' in data:
@@ -200,15 +210,17 @@ def evaluate_estimator(args):
     candidate_clock = (cfg.phase_observation_mode, cfg.phase_guidance.get('posture_gate_rad'))
     parent_clock = candidate_clock
     if args.comparison_checkpoint:
-        from ..go2w_config import stage_parent
-        parent = stage_parent(args.comparison_checkpoint)
+        from .diagnostics import comparison_actor
+        parent = comparison_actor(args.comparison_checkpoint, cfg)
         parent_clock = parent['phase_observation_mode'], parent['posture_gate_rad']
         parent_actor = torch.load(args.comparison_checkpoint, map_location=env.device, weights_only=False)['actor_state_dict']
-    elif runner.alg.stage_counts['finetune_updates']:
+    elif runner.alg.stage_counts.get('finetune_updates'):
         raise ValueError("Fine-tuned screen requires --comparison_checkpoint for the immutable truth-driven parent")
     from robot_gym.utils.export import tensor_hash
     declaration['parameter_hashes'] = dict(parent_actor=tensor_hash(parent_actor),
         candidate_actor=tensor_hash(candidate_actor), candidate_estimator=tensor_hash(candidate_estimator))
+    declaration['action_bound'] = (env.action_limits.tolist() if hasattr(env, "action_limits")
+                                   else cfg.normalization.clip_actions)
     declaration['actor_clocks'] = dict(truth=parent_clock, estimated=candidate_clock)
     write_json(out / 'screen_definition.json', declaration)
     env.command_resampling_enabled = False
@@ -275,11 +287,7 @@ def evaluate_estimator(args):
                             _, estimate = runner.alg.velocity_input(obs['estimator_history'])
                             data['estimate'].append(estimate.clone())
                         data['commands'].append(env.commands.clone())
-                        if source == 'truth' and cfg.config_version >= 6:
-                            obs = obs.clone(recurse=False)
-                            obs['policy'] = obs['policy'].clone()
-                            obs['policy'][:, :3] = obs['velocity_target'] * env.obs_scales.lin_vel
-                        actions = policy(obs)
+                        actions = policy(screen_observation(env, obs))
                         if condition != 'nominal' and tick == round(push_time/env.dt):
                             env.push_force[:, 0, :2] = torch.tensor([24., 18.], device=env.device)
                             env.push_steps_left[:] = round(.15/env.cfg.sim.dt)
@@ -299,12 +307,16 @@ def evaluate_estimator(args):
                         data['contacts'].append((state['nonfoot_contact_count'] + state['undesired_self_pair_count']).clone())
                 arrays = {k: torch.stack(v).cpu().numpy() for k, v in data.items()}
                 name = f'{condition}_{source}'
-                report['results'][name] = dict(zip(cases, metrics(arrays, env.dt)))
+                report['results'][name] = dict(zip(cases, metrics(arrays, env.dt, action_bounds=declaration['action_bound'])))
                 for row in report['results'][name].values():
                     row['velocity_source'] = source
                 # Keep temporal arrays for analysis; flat history alone is a portable export input.
                 histories = arrays.pop('histories')
                 np.savez_compressed(out / f'{name}.npz', histories=histories.reshape(-1, *histories.shape[2:]),
+                                    velocity_source=source, action_bound=declaration['action_bound'],
+                                    checkpoint_sha256=(declaration.get('comparison_checkpoint_sha256')
+                                                       if source == 'truth' and args.comparison_checkpoint
+                                                       else declaration['checkpoint_sha256']),
                                     quiet_stand_filter=filtered and source == 'estimated',
                                     leg_velocity_filter=sensor_cfg.get('leg_velocity_filter', 0.),
                                     clock_mode=mode, posture_gate_rad=thresholds or [], **arrays)

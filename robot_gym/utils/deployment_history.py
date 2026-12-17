@@ -88,7 +88,7 @@ def phase_features(phase, commands, axes, thresholds):
 
 
 def posture_phase_features(phase, commands, hip_error, previous, guidance, policy_dt):
-    """Return two clock slots and next [amplitude, used ticks, quiet ticks] for schemas 8 and 9.
+    """Return two clock slots and next [amplitude, used ticks, quiet ticks, optional retry ticks].
 
     hip_error is the four received encoder positions minus their references in rad.
     Start each trajectory with zeros in previous. Commit next only after issuing
@@ -116,6 +116,13 @@ def posture_phase_features(phase, commands, hip_error, previous, guidance, polic
     rearm = int(np.ceil(.5 * guidance['period_s'] / policy_dt))
     quiet = np.minimum(previous[:, 2] + 1, rearm) * (error <= low) * eligible
     elapsed = previous[:, 1]
+    hold = round(guidance.get('posture_retry_s', 0.) / policy_dt)
+    if hold:
+        prior = previous[:, 3]
+        stalled = (commands[:, :3] == 0).all(axis=1) & (elapsed >= limit) & (error >= high)
+        wait = np.where(prior < hold, (prior + 1) * stalled, prior)
+        elapsed = np.where((prior < hold) & (wait == hold), 0., elapsed)
+        wait = wait * eligible * (quiet < rearm)
     correction = ramp**2 * (3 - 2*ramp) * (elapsed < limit)
     half_phase = (phase + guidance['offsets']['FL_foot'] + 1e-6) % .5
     swing = half_phase > guidance['stance_fraction'] - .5 + 2e-6
@@ -123,7 +130,8 @@ def posture_phase_features(phase, commands, hip_error, previous, guidance, polic
     elapsed = np.minimum(elapsed + ((elapsed > 0) | (ramp > 0)), limit) * eligible * (quiet < rearm)
     angle = 2*np.pi*phase
     clock = np.stack((np.sin(angle), np.cos(angle)), axis=-1) * amplitude[:, None]
-    return clock, np.stack((amplitude, elapsed, quiet), axis=1)
+    state = (amplitude, elapsed, quiet)
+    return clock, np.stack((*state, wait) if hold else state, axis=1)
 
 
 def check_package(directory, torchscript=True, samples_file='parity_samples.npz'):
@@ -178,7 +186,7 @@ def check_package(directory, torchscript=True, samples_file='parity_samples.npz'
     for field in contract['estimator']['features']['fields']:
         if field['name'] == 'previous_issued_clipped_action':
             actions = history[:, -1, field['start']:field['stop']]
-            result['clipped_history_samples'] = int((abs(actions) >= contract['action_bound']-1e-6).any(1).sum())
+            result['clipped_history_samples'] = int((abs(actions) >= np.asarray(contract['action_bound'])-1e-6).any(1).sum())
     print(json.dumps(result, indent=2))
     return result
 

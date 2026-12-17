@@ -29,7 +29,7 @@ def train(args):
     env, _ = task_registry.make_env(args.task, args=args, env_cfg=cfg)
     runner, training = task_registry.make_alg_runner(env, args=args, train_cfg=training)
     output = Path(runner.logger.log_dir)
-    if not training.runner.resume and not getattr(args, "init_stage_from", None) and (
+    if not training.runner.resume and (
             runner.checkpoint_path is not None or runner.alg.optimizer.state):
         raise ValueError("Fresh training unexpectedly loaded learning state")
     metadata = {
@@ -44,11 +44,13 @@ def train(args):
     from robot_gym.utils.estimator_ppo import TrainingBudgetReached, assert_frozen_parent
     if enabled(env.cfg):
         runner.alg.budget_seconds = args.training_seconds
+        if runner.alg.budget_seconds is None and runner.alg.stage != "joint":
+            runner.alg.budget_seconds = 1800
         runner.alg.budget_started = started
         metadata["estimator"] = dict(config=env.cfg.velocity_estimator,
             initial_counters=runner.alg.stage_counts.copy(),
-            optimizer_change="none" if runner.alg.stage == "warmup" else f"retain Adam moments; fixed PPO LR {runner.alg.learning_rate}",
-            trajectory_continuation="new simulator/RNG episode; learning states restored")
+            ppo_schedule=training.algorithm.schedule, budget_seconds=runner.alg.budget_seconds,
+            trajectory_continuation="new simulator episode" if training.runner.resume else "fresh estimator and PPO")
     write_json(output / "preparation.json", metadata)
     try:
         runner.learn(num_learning_iterations=training.runner.max_iterations, init_at_random_ep_len=True)
@@ -57,11 +59,6 @@ def train(args):
         metadata["status"] = "wall_time_cap"
         print(str(error), flush=True)
         runner.save(str(output / f"model_{runner.current_learning_iteration}.pt"))
-    except (Exception, KeyboardInterrupt):
-        # A robust PPO update can be interrupted between minibatches. Keep its last complete checkpoint.
-        if enabled(env.cfg) and "leg_gradient_coef" not in runner.alg.estimator_config:
-            runner.save(str(output / f"model_{runner.current_learning_iteration}.pt"))
-        raise
     finally:
         metadata.update(env.training_metadata())
         metadata["last_iteration_label"] = runner.current_learning_iteration

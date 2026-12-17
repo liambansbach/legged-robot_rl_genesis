@@ -49,11 +49,13 @@ def demand(commands):
     return value.square() * (3 - 2 * value)
 
 
-def posture_clock_state(phase, commands, hip_error, previous, guidance, dt, mode='command_or_posture'):
-    """Return [amplitude, correction ticks, quiet ticks] for the action about to be issued.
+def posture_clock_state(phase, commands, hip_error, previous, guidance, dt, mode='command_or_posture',
+                        *, correction_limit_ticks=None):
+    """Return [amplitude, correction ticks, quiet ticks, optional retry ticks] for the next action.
 
     The prior state belongs to the last executed action. Re-reading a boundary with
     a new command therefore cannot advance the timer. Hip offsets are measured radians.
+    The optional cutoff lets simulation experiments isolate the clock duration for a frozen actor.
     """
     low, high = guidance['posture_gate_rad']
     error = hip_error.abs().amax(dim=1)
@@ -65,10 +67,18 @@ def posture_clock_state(phase, commands, hip_error, previous, guidance, dt, mode
         eligible = (commands == 0).all(dim=1)
     else:
         raise ValueError(f"Unknown posture clock mode: {mode}")
-    limit = round(2 * guidance['period_s'] / dt)
+    limit = round(2 * guidance['period_s'] / dt) if correction_limit_ticks is None else correction_limit_ticks
     rearm = math.ceil(.5 * guidance['period_s'] / dt)
     quiet = (previous[:, 2] + 1).clamp_max(rearm) * (error <= low) * eligible
     elapsed = previous[:, 1]
+    hold = round(guidance.get('posture_retry_s', 0.) / dt)
+    if hold:
+        # Saturation latches the retry until the ordinary clock rearms.
+        prior = previous[:, 3]
+        stalled = (commands[:, :3] == 0).all(dim=1) & (elapsed >= limit) & (error >= high)
+        wait = torch.where(prior < hold, (prior + 1) * stalled, prior)
+        elapsed = torch.where((prior < hold) & (wait == hold), 0., elapsed)
+        wait = wait * eligible * (quiet < rearm)
     correction = ramp.square() * (3 - 2 * ramp) * (elapsed < limit)
     # Diagonals overlap in stance twice per period. Finish an active swing before
     # reducing its amplitude, even if the offset clears or the two-cycle budget expires.
@@ -76,7 +86,8 @@ def posture_clock_state(phase, commands, hip_error, previous, guidance, dt, mode
     swing = half_phase > guidance['stance_fraction'] - .5 + 2e-6
     amplitude = torch.maximum(motion, eligible * torch.maximum(correction, previous[:, 0] * swing))
     elapsed = (elapsed + ((elapsed > 0) | (ramp > 0))).clamp_max(limit) * eligible * (quiet < rearm)
-    return torch.stack((amplitude, elapsed, quiet), dim=1)
+    state = (amplitude, elapsed, quiet)
+    return torch.stack((*state, wait) if hold else state, dim=1)
 
 
 def clock_observation(phase, commands, mode="unconditional", amplitude=None):

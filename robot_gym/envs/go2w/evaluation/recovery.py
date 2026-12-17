@@ -12,6 +12,7 @@ from robot_gym.utils.velocity_estimator import enabled, inference_policy
 from ..go2w_config import GO2WCfg, LEG_JOINTS, SIDES
 from ..go2w_env import push_moment
 from .diagnostics import loaded_properties
+from .estimator import screen_observation
 from .evaluate import swing_events
 
 
@@ -31,6 +32,8 @@ CASES = [
     ('max_forward', 0, 0, 1., (1.5, 0, 0)), ('max_reverse', 0, 0, 1., (-1., 0, 0)),
     ('max_side', 0, 0, 1., (0, .6, 0)), ('max_yaw', 0, 0, 1., (0, 0, 1.5)),
     ('corner', 0, 0, 1., (1.5, .6, 1.5)), ('mirrored_corner', 0, 0, 1., (1.5, -.6, -1.5)),
+    ('precision', 0, 0, 1., (.035, 0, 0)), ('cruise', 0, 0, 1., (1., 0, 0)),
+    ('mixed', 0, 0, 1., (.75, .24, .8)), ('mixed_mirror', 0, 0, 1., (.75, -.24, -.8)),
 ]
 
 # After three seconds of the first command, switch directly to the second for five seconds.
@@ -53,6 +56,7 @@ def configure_screen(cfg, args):
     if args.num_envs not in (None, n):
         raise ValueError(f'This screen runs {n} parallel cases')
     if args.screen_physics == 'current':
+        cfg.terrain = GO2WCfg().terrain
         cfg.sim.friction_cone = GO2WCfg.sim.friction_cone
         cfg.sim.impratio = GO2WCfg.sim.impratio
         cfg.sim.contact_resolution = GO2WCfg.sim.contact_resolution
@@ -233,6 +237,37 @@ def rolling_outcome(d, use, hip_error, steps, dt, censored):
                 heading_change_deg=float(np.rad2deg(np.unwrap(yaw)[-1] - yaw[0])))
 
 
+class EffortMeter:
+    """Integrate work over the actual delayed motor commands, including wheel PD."""
+
+    def __init__(self, env):
+        self.env = env
+        self.weights = env.dof_vel.new_tensor([
+            {"hip": .5, "thigh": .5, "calf": .125, "foot": 0.}[name.split("_")[1]]
+            for name in env.joint_names])
+
+    def begin_step(self, actions):
+        self.dq = self.env.dof_vel
+        self.squares = torch.zeros_like(self.dq)
+        self.work = self.dq.new_zeros(len(self.dq))
+
+    def before_substep(self):
+        self.torque = self.env.robot.get_dofs_control_force(self.env.joint_dof_idx).clone()
+
+    def after_substep(self):
+        dq = self.env.robot.get_dofs_velocity(self.env.joint_dof_idx)
+        self.squares.addcmul_(self.torque, self.torque)
+        self.work += (self.torque * (self.dq + dq) * .5).relu().sum(1) * self.env.cfg.sim.dt
+        self.dq = dq
+
+    def contacts(self, contacts):
+        pass
+
+    def capture(self):
+        return dict(leg_load_nm2=(self.squares * self.weights).sum(1) / self.env.cfg.control.decimation,
+                    positive_work_j=self.work)
+
+
 def case_metrics(data, env, i, start, *, rolling=False):
     ok = data['valid'][:, i].astype(bool)
     d = {key: value[ok, i] for key, value in data.items()}
@@ -243,6 +278,8 @@ def case_metrics(data, env, i, start, *, rolling=False):
     d = {k: v[~d['failure'].astype(bool)] for k, v in d.items()}
     events = physical_steps(d, env.dt)
     hip, wheels = env.hip_indices, env.wheel_action_indices
+    bounds = (env.action_limits.cpu().numpy() if hasattr(env, 'action_limits')
+              else np.full(len(env.leg_action_indices) + len(wheels), env.cfg.normalization.clip_actions))
     reference = env.default_dof_pos[0, hip].cpu().numpy()
     hip_error = d['dof_pos'][:, hip] - reference
     outside = outside_stand_limits(d['base_ang_vel'], d['rpy'], hip_error, d['ground_normal_z'])
@@ -270,7 +307,7 @@ def case_metrics(data, env, i, start, *, rolling=False):
                      hip_servo_error_rms_rad=np.sqrt(np.mean((target_offset-actual_error)**2, axis=0)).tolist(),
                      hip_rms_nm=np.sqrt(np.mean(effort**2, axis=0)).tolist(), hip_peak_nm=effort.max(0).tolist(),
                      hip_seconds_above_10_nm=((effort > 10).sum(0)*env.dt).tolist(),
-                     any_wheel_clipped_fraction=float((abs(d['raw_actions'][use][:, wheels]) >= 1-1e-6).any(1).mean()),
+                     any_wheel_clipped_fraction=float((abs(d['raw_actions'][use][:, wheels]) >= bounds[wheels]-1e-6).any(1).mean()),
                      loaded_scrub_rms_m_s=float(np.sqrt(np.mean(scrub**2))) if len(scrub) else None,
                      min_base_clearance_m=float(d['base_clearance'][use].min()),
                      recovery_s=float(recover.sum()*env.dt),
@@ -280,6 +317,16 @@ def case_metrics(data, env, i, start, *, rolling=False):
         targets = d['applied_actions'][use][:, legs] * env.action_scale[0, legs].cpu().numpy()
         final = slice(-round(1 / env.dt), None)
         speed, torque = d['dof_vel'][use][:, legs], d['torques'][use][:, hip]
+        stats['leg_clipped_fraction'] = float((abs(d['raw_actions'][use][:, legs]) >= bounds[legs]-1e-6).mean())
+        if 'positive_work_j' in d and not stats['censored'] and len(velocity) >= round(1 / env.dt):
+            actual = np.column_stack((velocity[:, :2], rates[:, 2]))[final]
+            tracking = actual - d['commands'][use][final]
+            work = float(d['positive_work_j'][use][final].sum())
+            distance = float(np.linalg.norm(np.diff(pos[:, :2], axis=0)[final], axis=1).sum())
+            stats.update(final_mae_vx_vy_yaw=np.abs(tracking).mean(0).tolist(),
+                         final_leg_load_nm2=float(d['leg_load_nm2'][use][final].mean()),
+                         final_positive_work_j=work, final_path_m=distance,
+                         final_positive_j_per_m=work / distance if distance >= .05 else None)
         stats['phase_actuation'] = actuator_window(targets, speed, torque, env.dt)
         stats['final_second_actuation'] = actuator_window(targets[final], speed[final], torque[final], env.dt)
         if not d['commands'][use].any():
@@ -399,7 +446,7 @@ def rollout(env, policy, schedule, phase_start):
                 env.compute_observations()
                 observation = env.get_observations()
                 amplitude = observation['policy'][:, -2:].norm(dim=1)
-                raw = policy(observation)
+                raw = policy(screen_observation(env, observation))
                 estimate_error = None
                 if getattr(env, 'velocity_source', None) == 'estimated':
                     estimate_error = env.estimated_velocity - observation['velocity_target']
@@ -412,6 +459,8 @@ def rollout(env, policy, schedule, phase_start):
                         "posture_correction", "balance_catch", "recovering", "base_clearance", "desired_swing",
                         "wheel_contact_lateral_speed", "fallen", "nonfoot_contact_count")
                 values = {key: state[key] for key in keys}
+                if "positive_work_j" in state:
+                    values.update(positive_work_j=state["positive_work_j"], leg_load_nm2=state["leg_load_nm2"])
                 values['clock_amplitude'] = amplitude
                 values['ground_normal_z'] = env.ground_normal[:, 2]
                 if 'catch_outside_disturbance' in state:
@@ -467,7 +516,14 @@ def evaluate_recovery(env, runner, args, out, *, actors=None):
             env.push_steps_left[push] = round(.16 / env.cfg.sim.dt)
 
     sources = [args.velocity_source] if args.velocity_source else (['truth', 'estimated'] if enabled(env.cfg) else ['truth'])
-    report = dict(metric_schema_version=3, cases=ROLLING_TRANSITIONS if rolling else CASES,
+    env.physics_diagnostics = EffortMeter(env)
+    report = dict(metric_schema_version=4,
+                  target_timing="Position and velocity targets are issued at the policy boundary before drive delay. "
+                                "Load and work use applied torque after drive delay.",
+                  effort_window="Last complete second per phase. Sum positive work from pre-step torque and midpoint speed. "
+                                "Leg load is mean summed squared torque weighted .5/.5/.125 for hip/thigh/calf. "
+                                "J/m requires at least 5 cm of horizontal path. No electrical or thermal model.",
+                  cases=ROLLING_TRANSITIONS if rolling else CASES,
                   actuation_profile=args.screen_actuation, sensor_stress=args.screen_sensor_stress,
                   quiet_stand_filter=getattr(args, 'quiet_stand_filter', False),
                   leg_order=[env.joint_names[j] for j in env.leg_action_indices],

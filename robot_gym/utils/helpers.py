@@ -117,8 +117,6 @@ def update_cfg_from_args(env_cfg, cfg_train, args, *, replay=False):
         raise ValueError(f"Configuration asset {env_cfg.asset.name!r} conflicts with task {args.task!r}")
     task = task_registry.get_task_class(args.task)
     if args.resume and not replay:
-        if getattr(args, "init_stage_from", None):
-            raise ValueError("--init_stage_from starts a separate truth-input training run")
         saved_env, saved_train, checkpoint = task_registry.load_saved_run(args, replay=False)
         args.resolved_checkpoint = str(checkpoint)
         # A current config class can expose new class defaults even after its
@@ -177,7 +175,7 @@ def get_args(*, play=False):
         {"name": "--velocity_source", "choices": ["truth", "estimated"], "help": "Replay input; estimator checkpoints default to estimated from startup"},
         {"name": "--sensor_delay_steps", "type": int, "help": "Estimator-path sensor delay in policy ticks; unmeasured sensitivity setting"},
         {"name": "--sensor_hold_steps", "type": int, "help": "Estimator-path coherent sensor acquisition interval"},
-        {"name": "--training_seconds", "type": float, "default": 1800, "help": "Estimator training wall-time budget including previous stages (seconds)"},
+        {"name": "--training_seconds", "type": float, "help": "Cumulative estimator budget in seconds (joint: no cap, staged: 1800)"},
         {"name": "--estimator_screen", "action": "store_true", "help": "Matched estimator screen through the shared evaluation entry point"},
         {"name": "--comparison_checkpoint", "help": "Comparison actor checkpoint for estimator screening or a Go2-W truth recovery screen"},
         {"name": "--onnx", "action": "store_true", "help": "Also export ONNX and validate recorded histories with ONNX Runtime"},
@@ -232,7 +230,7 @@ def get_args(*, play=False):
         parser.error("--onnx requires --export")
     if args.estimator_init and (not args.resume or args.estimator_stage == 'finetune'):
         parser.error("--estimator_init requires --resume and the warmup stage")
-    if not np.isfinite(args.training_seconds) or args.training_seconds <= 0:
+    if args.training_seconds is not None and (not np.isfinite(args.training_seconds) or args.training_seconds <= 0):
         parser.error("--training_seconds must be finite and positive")
 
     device_type, separator, device_id = args.device.partition(":")

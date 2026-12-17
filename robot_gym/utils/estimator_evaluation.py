@@ -59,9 +59,10 @@ def collect(env, runner, source, commands, path, max_steps):
                 fallen = bool(state["fallen"].any())
                 break
     arrays = {name: torch.stack(rows).cpu().numpy() for name, rows in samples.items()}
+    bounds = env.action_limits.cpu().numpy() if hasattr(env, "action_limits") else env.cfg.normalization.clip_actions
     result = dict(samples=len(arrays["actions"]), fallen=fallen,
                   tracking_rmse_vx_vy_yaw=np.sqrt(np.mean(arrays["tracking_error"] ** 2, axis=(0, 1))).tolist(),
-                  saturation_fraction=float((np.abs(arrays["actions"]) >= env.cfg.normalization.clip_actions - 1e-6).mean()))
+                  saturation_fraction=float((np.abs(arrays["actions"]) >= bounds - 1e-6).mean()))
     if estimator:
         history = arrays["histories"]
         arrays["histories"] = history.reshape(-1, *history.shape[2:])
@@ -93,12 +94,13 @@ def evaluate(args):
             if args.comparison_checkpoint:
                 parent = torch.load(args.comparison_checkpoint, map_location=env.device, weights_only=False)
                 runner.alg.actor.load_state_dict(parent["actor_state_dict"])
-            elif runner.alg.stage_counts["finetune_updates"]:
+            elif runner.alg.stage_counts.get("finetune_updates"):
                 raise ValueError("Supply the parent --comparison_checkpoint for a fine-tuned actor")
         elif args.comparison_checkpoint:
             raise ValueError("--comparison_checkpoint requires --estimator_screen")
         definition = dict(task=args.task, commands=commands, policy_dt=env.dt, hold_ticks=max(1, round(.5/env.dt)),
-                          seed=cfg.seed, action_bound=cfg.normalization.clip_actions, checkpoint_sha256=sha256(checkpoint),
+                          seed=cfg.seed, checkpoint_sha256=sha256(checkpoint),
+                          action_bound=env.action_limits.tolist() if hasattr(env, "action_limits") else cfg.normalization.clip_actions,
                           source_config=args.resolved_config_path, source_config_sha256=sha256(args.resolved_config_path))
         if args.comparison_checkpoint:
             definition["parent_checkpoint_sha256"] = sha256(args.comparison_checkpoint)

@@ -151,22 +151,29 @@ class Go2WEnv(LeggedRobot):
 
     @staticmethod
     def configure_evaluation(cfg, args):
-        if getattr(args, "hardware_feedback", None) is not None or getattr(args, "robust_feedback", None) is not None:
-            raise ValueError("Use --feedback_test for replay of a feedback training stage")
         trial = getattr(args, "feedback_test", None)
         if trial is not None:
             if len(trial) not in (3, 4):
                 raise ValueError("Expected --feedback_test COMPLIANCE DELAY_MS DQ_WEIGHT [STIFFNESS_FACTOR]")
             scale, delay_ms, weight = trial[:3]
             stiffness = trial[3] if len(trial) == 4 else 1.
-            if not (0 <= scale <= 1.5 and delay_ms in (0., 5., 10., 15.) and 0 <= weight < 1 and 0 < stiffness < math.inf):
-                raise ValueError("Expected compliance in [0,1.5], delay 0/5/10/15 ms, dq weight in [0,1) and positive stiffness")
+            delays = (0., 5., 10., 15., 20.) if cfg.config_version >= 15 else (0., 5., 10., 15.)
+            if not (0 <= scale <= 1.5 and delay_ms in delays and 0 <= weight < 1 and 0 < stiffness < math.inf):
+                raise ValueError(f"Expected compliance in [0,1.5], delay in {delays} ms, dq weight in [0,1) and positive stiffness")
             if cfg.config_version < 12:
                 go2w_config.enable_hardware_feedback(cfg)
             cfg.control.leg_drive.update(evaluation_scale=scale, evaluation_delay_steps=int(delay_ms / 5))
             if len(trial) == 4 or cfg.config_version >= 13:
                 cfg.control.leg_drive["evaluation_stiffness"] = stiffness
             cfg.velocity_estimator["leg_velocity_filter"] = weight
+        retry = getattr(args, "posture_retry_s", None)
+        if retry is not None:
+            dt = cfg.sim.dt * cfg.control.decimation
+            if cfg.phase_observation_mode != "command_or_rolling_posture" or getattr(args, "export", False):
+                raise ValueError("--posture_retry_s requires rolling posture replay without export")
+            if not dt <= retry < math.inf or not math.isclose(retry / dt, round(retry / dt)):
+                raise ValueError("--posture_retry_s requires whole, positive policy ticks")
+            cfg.phase_guidance["posture_retry_s"] = retry
         cfg.phase_guidance["randomize_reset"] = False
         cfg.control.armature_override = None
         cfg.control.quiet_stand_filter = getattr(args, "quiet_stand_filter", False)
@@ -189,31 +196,17 @@ class Go2WEnv(LeggedRobot):
 
     def finalize_runner_loading(self, runner, train_cfg, args):
         """Verify native full-state restoration and registered scales before learning."""
-        if getattr(args, "init_stage_from", None):
-            source = torch.load(runner.checkpoint_path, map_location="cpu", weights_only=False)
-            actor = runner.alg.actor.state_dict()
-            if (source["actor_state_dict"].keys() != actor.keys()
-                    or any(not torch.equal(value, actor[k].cpu()) for k, value in source["actor_state_dict"].items())
-                    or runner.alg.optimizer.state or runner.current_learning_iteration != 0
-                    or int(runner.alg.critic.obs_normalizer.count) != 0):
-                raise ValueError("Stage requires the exact parent actor and fresh critic statistics, Adam and iteration")
-            estimator = source.get("velocity_estimator", {})
-            self.resume_validation = dict(actor_bitwise_unchanged=True, source_iteration=source["iter"],
-                                          parent_estimator_counters=estimator.get("counters"),
-                                          actor_input="truth", critic="fresh", optimizer="fresh", iteration=0)
-            return
+        if self.cfg.config_version >= 15:
+            runner.alg.training_drive = self.leg_drive
+            self.leg_drive.completed_updates = runner.alg.stage_counts.get("joint_updates", 0)
+            if self.leg_drive.completed_updates:
+                self.reset()  # Draw the first episode from the restored drive curriculum.
         if not args.resume:
             return
         import math
         from robot_gym.utils.helpers import class_to_dict
         from .evaluation.training_diagnostics import verify_resume_state
         state = verify_resume_state(runner, runner.checkpoint_path)
-        if self.cfg.config_version == 13:
-            runner.alg.training_drive = self.leg_drive
-            self.leg_drive.completed_updates = runner.alg.stage_counts.get("robust_updates", 0)
-            if self.leg_drive.completed_updates:
-                # Sample the first rollout from the restored curriculum as well.
-                self.reset()
         scales = class_to_dict(self.cfg.rewards.scales)
         expected = {k: v if k in self.cfg.rewards.discrete_reward_names else v * self.dt
                     for k, v in scales.items() if v}
@@ -402,6 +395,8 @@ class Go2WEnv(LeggedRobot):
             for i, n in enumerate(self.joint_names)
             if self.cfg.control.control_type[n] == "V"
         ]
+        if self.cfg.config_version >= 15:
+            self.action_limits = self.action_scale.new_tensor(go2w_config.action_limits(self.cfg, self.joint_names))
         if getattr(self.cfg.init_state, 'stand_reset', None):
             self._init_stand_resets()
         probabilities = [
@@ -439,7 +434,8 @@ class Go2WEnv(LeggedRobot):
             from .sensors import QuietSensors
             path = Path(self.urdf_reader.robot_file_path_absolute).parent.parent / self.cfg.noise.quiet_trace
             self.quiet_sensors = QuietSensors(path, self.joint_names, self.num_envs, self.device,
-                                              getattr(self.cfg.noise, 'velocity_input_error', None))
+                                              getattr(self.cfg.noise, 'velocity_input_error', None),
+                                              session_dq_bias=self.cfg.config_version >= 15)
         if hasattr(self, 'reset_kind'):
             self.hip_error_ticks = torch.zeros_like(self.reset_kind)
             self.hip_settle_ticks = torch.zeros_like(self.reset_kind)
@@ -464,9 +460,17 @@ class Go2WEnv(LeggedRobot):
         self.push_event_duration_steps = torch.zeros_like(self.push_event_tier)
         self.push_event_impulse_ns = torch.zeros(self.num_envs, device=self.device)
         c = self.cfg.rewards.reference_pose
-        self.reference_pose_scales = torch.tensor(
-            [c['scales_rad'][self.joint_names[i].split('_')[1]] for i in self.leg_action_indices],
-            device=self.device)
+        if self.cfg.config_version < 15:
+            self.reference_pose_scales = torch.tensor(
+                [c['scales_rad'][self.joint_names[i].split('_')[1]] for i in self.leg_action_indices],
+                device=self.device)
+        if "stand_calf_rad" in c:
+            calves = [j for j, i in enumerate(self.leg_action_indices) if self.joint_names[i].endswith("_calf_joint")]
+            lower, upper = self.dof_pos_limits[[self.leg_action_indices[j] for j in calves]].unbind(1)
+            if not ((lower <= c["stand_calf_rad"]) & (c["stand_calf_rad"] <= upper)).all():
+                raise ValueError("Stand calf reward reference is outside the robot's joint limits")
+            self.stand_reference_legs = self.default_dof_pos[:, self.leg_action_indices].clone()
+            self.stand_reference_legs[:, calves] = c["stand_calf_rad"]
         # Resolve names/adjacency once. Physical self-collision remains enabled.
         names = {link.name: link.idx_local for link in self.robot.links}
         self.self_contact_pairs = ~torch.eye(len(names), dtype=torch.bool, device=self.device)
@@ -495,7 +499,8 @@ class Go2WEnv(LeggedRobot):
         if getattr(self.cfg.init_state, 'stand_reset', None) or self.height_samples is not None:
             self.wheel_contact_lateral_speed = torch.zeros_like(self.wheel_clearance)
         self.phase = torch.zeros(self.num_envs, device=self.device)
-        self.gait_state = self.phase.new_zeros((self.num_envs, 3))
+        clock_fields = 4 if self.cfg.phase_guidance.get("posture_retry_s") else 3
+        self.gait_state = self.phase.new_zeros((self.num_envs, clock_fields))
         self.next_gait_state = torch.zeros_like(self.gait_state)
         self.hip_obs_columns = [12 + i for i, j in enumerate(self.leg_action_indices)
                                 if self.joint_names[j].endswith('_hip_joint')]
@@ -1229,10 +1234,22 @@ class Go2WEnv(LeggedRobot):
         error = torch.relu((height - self.cfg.rewards.base_height_target).abs() - c["height_tolerance_m"])
         return huber(error / c["height_scale_m"])
 
+    def _reward_hip_alignment(self):
+        # Only discourage lateral splay. The policy can choose thigh/calf angles under load.
+        from .phase import huber
+        c = self.cfg.rewards.reference_pose
+        hips = huber(self.stand_hip_error / c['scales_rad']['hip'])
+        weight = torch.maximum(self._stand_mask(), c['rolling_hip_fraction'] * self._alignment_command())
+        return weight * .5 * (hips.sum(dim=1) + hips.amax(dim=1))
+
     def _reward_reference_pose(self):
         from .phase import reference_pose_error
         legs = self.leg_action_indices
-        cost = reference_pose_error(self.dof_pos[:, legs], self.default_dof_pos[:, legs],
+        reference = self.default_dof_pos[:, legs]
+        if hasattr(self, 'stand_reference_legs'):
+            reference = torch.where((self.commands[:, :3] == 0).all(dim=1, keepdim=True),
+                                    self.stand_reference_legs, reference)
+        cost = reference_pose_error(self.dof_pos[:, legs], reference,
                                     self.reference_pose_scales, self.commands, self.cfg.rewards.reference_pose)
         if hasattr(self, 'recovering'):
             from .phase import huber
@@ -1311,6 +1328,8 @@ class Go2WEnv(LeggedRobot):
         return cost
 
     def _reward_leg_action_rate(self):
+        if self.cfg.config_version >= 15:
+            return self._target_change(self.leg_action_indices)
         cost = (self.actions - self.last_actions)[:, self.leg_action_indices].square().sum(dim=1)
         if self.cfg.config_version >= 10:
             quiet = self._stand_mask() * (1. - self._posture_motion())
@@ -1321,6 +1340,28 @@ class Go2WEnv(LeggedRobot):
     def _leg_motion_cost_fraction(self):
         return 1. - (1. - self.cfg.rewards.recovery['free_joint_fraction']) * self._posture_motion()
 
+    def _target_change(self, indices):
+        delta = (self.actions - self.last_actions) * self.action_scale
+        return delta[:, indices].square().sum(dim=1)
+
+    def _reward_action_excess(self):
+        # A saturated actuator hides exploration from physical slew costs. Only
+        # charge the part of a request that no actuator could execute.
+        excess = (self.requested_actions - self.actions) / self.action_limits
+        return excess.square().sum(dim=1)
+
+    def _reward_motor_load(self):
+        # Keep a load cost even at zero velocity. Extra weight on the hottest hip proxy.
+        d = self.leg_drive
+        leg = (d.squares * d.load_weights).sum(dim=1) + d.squares[:, d.hips].amax(dim=1)
+        return leg / self.cfg.control.decimation + self.torques[:, self.wheel_action_indices].square().sum(dim=1)
+
+    def _reward_positive_power(self):
+        # Legs sampled at the four PD updates, wheel control force at the policy boundary.
+        wheels = self.wheel_action_indices
+        wheel_power = (self.torques[:, wheels] * self.dof_vel[:, wheels]).relu().sum(dim=1)
+        return self.leg_drive.positive_power / self.cfg.control.decimation + wheel_power
+
     def _reward_stand_hip_effort(self):
         # A sustained load on just one abduction motor also incurs a cost.
         squared = self.torques[:, self.hip_indices].square()
@@ -1330,4 +1371,6 @@ class Go2WEnv(LeggedRobot):
         return weight * .5 * (squared.mean(dim=1) + squared.amax(dim=1))
 
     def _reward_wheel_action_rate(self):
+        if self.cfg.config_version >= 15:
+            return self._target_change(self.wheel_action_indices)
         return (self.actions - self.last_actions)[:, self.wheel_action_indices].square().sum(dim=1)
